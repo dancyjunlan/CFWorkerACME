@@ -1,7 +1,7 @@
 {
   "name": "CFWorkerACME",
   "scripts": {
-    "build": "npm --prefix frontend run build",
+    "build": "npm --prefix frontend ci --include=dev --progress=false && npm --prefix frontend run build",
     "web-dev": "npm --prefix frontend run dev",
     "web-build": "npm --prefix frontend run build",
     "web-install": "npm --prefix frontend install",
