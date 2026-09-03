@@ -35,8 +35,8 @@
   "d1_databases": [
     {
       "binding": "DB_CF",
-      "database_name": "DB_CF",
-      "database_id": "<database-id>"
+      "database_name": "cert",
+      "database_id": "74162370-06ea-42c3-87a5-88deeb4142f3"
     }
   ],
   "observability": {
