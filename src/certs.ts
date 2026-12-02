@@ -225,8 +225,19 @@ export async function Processing(env: Bindings) {
 // - flag=5  证书签发完成
 // - flag=-1 失败
 // - 或本轮处理后 flag 未发生变化（例如等待 DNS 传播或 CA processing）
+export interface ProcessContext {
+    client?: any;
+    authorSave?: Record<string, Record<string, any>>;
+    fromNewApply?: boolean;
+    fromSetApply?: boolean;
+    fromDnsAuthy?: boolean;
+}
+
 export async function processOne(env: Bindings, order_uuid: string) {
     let result: any[] = [];
+    // 同一次请求内复用 ACME Client（共享 directoryCache、accountUrl、replay-nonce）
+    // 与已拉取的授权信息，大幅减少 Cloudflare Workers 单次请求的 subrequest 次数。
+    const ctx: ProcessContext = {};
     // 自愈检查：订单已创建（data 存在）但 list 中某些域名 auth 缺失，则回到 flag=1 重跑 setApply
     {
         let cur: any = (await saves.selectDB(
@@ -267,22 +278,31 @@ export async function processOne(env: Bindings, order_uuid: string) {
             break;
         }
         try {
-            if (flag === 0) result.push(await newApply(env, order_user, order_info));
-            else if (flag === 1) result.push(await setApply(env, order_user, order_info));
-            else if (flag === 3) result.push(await dnsAuthy(env, order_user, order_info));
-            else if (flag === 4) result.push(await getCerts(env, order_user, order_info));
+            if (flag === 0) result.push(await newApply(env, order_user, order_info, ctx));
+            else if (flag === 1) result.push(await setApply(env, order_user, order_info, ctx));
+            else if (flag === 3) result.push(await dnsAuthy(env, order_user, order_info, ctx));
+            else if (flag === 4) result.push(await getCerts(env, order_user, order_info, ctx));
             else break;
         } catch (e) {
             const msg = extractAcmeError(e);
             console.error("processOne error at flag=" + flag + ":", e);
+            // 识别 Cloudflare Workers 单次调用 subrequest 次数限制：这是可恢复的临时上限，
+            // 保留当前进度 flag（不打成 -1），交由后台 Cron（1 分钟内）或用户点击「立即处理」无缝接力完成。
+            const isSubrequestLimit = /too many subrequests/i.test(msg);
             try {
-                await saves.updateDB(env.DB_CF, "Apply",
-                    {flag: -1, text: "处理失败: " + msg},
-                    {uuid: order_uuid});
+                if (isSubrequestLimit && flag >= 1) {
+                    await saves.updateDB(env.DB_CF, "Apply", {
+                        text: "本轮处理已达单次请求上限，进度已保存，后台将在 1 分钟内自动接力完成（也可点击「立即处理」立即继续）",
+                    }, {uuid: order_uuid});
+                } else {
+                    await saves.updateDB(env.DB_CF, "Apply",
+                        {flag: -1, text: "处理失败: " + msg},
+                        {uuid: order_uuid});
+                }
             } catch (ue) {
                 console.error("processOne persist error failed:", ue);
             }
-            result.push({"texts": "处理失败: " + msg});
+            result.push({"texts": isSubrequestLimit ? "进度已保存，等待接力完成" : "处理失败: " + msg});
             break;
         }
         // 若本轮处理后 flag 未推进，防止死循环
@@ -294,11 +314,12 @@ export async function processOne(env: Bindings, order_uuid: string) {
 }
 
 // 新增证书订单 =====================================================================================
-export async function newApply(env: Bindings, order_user: any, order_info: any) {
-    let client_data: any = await getStart(env, order_user, order_info);
+export async function newApply(env: Bindings, order_user: any, order_info: any, ctx?: ProcessContext) {
+    let client_data: any = ctx?.client ?? await getStart(env, order_user, order_info);
     if (client_data == null) {
         throw new Error("ACME 客户端初始化失败");
     }
+    if (ctx) ctx.client = client_data;
     let domain_list: any = await getNames(order_info, true);
     try {
         let orders_data: any = JSON.stringify(await client_data.createOrder({identifiers: domain_list}));
@@ -309,6 +330,7 @@ export async function newApply(env: Bindings, order_user: any, order_info: any) 
             text: "订单创建成功，正在准备验证记录",
             data: orders_data,
         }, {uuid: order_info['uuid']});
+        if (ctx) ctx.fromNewApply = true;
     } catch (e) {
         const msg = extractAcmeError(e);
         console.error("newApply createOrder failed:", e);
@@ -327,11 +349,15 @@ export async function newApply(env: Bindings, order_user: any, order_info: any) 
 }
 
 // 准备验证挑战 & Cloudflare DNS 自动写入（方案 B） ================================================
-export async function setApply(env: Bindings, order_user: any, order_info: any) {
+export async function setApply(env: Bindings, order_user: any, order_info: any, ctx?: ProcessContext) {
     const rawList: any[] = JSON.parse(order_info['list'] || "[]") || [];
     const orders_text: any = JSON.parse(order_info['data']);
-    const client_data: any = await getStart(env, order_user, order_info);
-    const orders_data: any = await client_data.getOrder(orders_text);
+    const client_data: any = ctx?.client ?? await getStart(env, order_user, order_info);
+    if (ctx) ctx.client = client_data;
+    // 刚由 newApply 创建的订单无需重复调 getOrder，直接复用
+    const orders_data: any = (ctx?.fromNewApply && Array.isArray(orders_text?.authorizations))
+        ? orders_text
+        : await client_data.getOrder(orders_text);
 
     // 若订单在 CA 侧已经可以直接签发/已签发，直接跳到 flag=4
     if (orders_data?.status === "ready" || orders_data?.status === "valid" || orders_data?.status === "processing") {
@@ -346,6 +372,10 @@ export async function setApply(env: Bindings, order_user: any, order_info: any) 
     }
 
     const author_save: Record<string, Record<string, any>> = await getAuthy(client_data, orders_data, rawList);
+    if (ctx) {
+        ctx.authorSave = author_save;
+        ctx.fromSetApply = true;
+    }
 
     // 1) 仅清理本订单上一次遗留的 Cloudflare TXT 记录（精准按 cf_record_id 删，不误删同单其他记录）
     for (const domain_item of rawList) {
@@ -591,28 +621,40 @@ export async function opDomain(env: Bindings, order_user: any, order_info: any, 
 }
 
 // 执行域名验证 ====================================================================================
-export async function dnsAuthy(env: Bindings, order_user: any, order_info: any) {
+export async function dnsAuthy(env: Bindings, order_user: any, order_info: any, ctx?: ProcessContext) {
     const rawList: any[] = JSON.parse(order_info['list'] || "[]") || [];
     const orders_text: any = JSON.parse(order_info['data']);
-    const client_data: any = await getStart(env, order_user, order_info);
-    let orders_data: any = await client_data.getOrder(orders_text);
+    const client_data: any = ctx?.client ?? await getStart(env, order_user, order_info);
+    if (ctx) ctx.client = client_data;
 
-    if (orders_data?.status === "ready" || orders_data?.status === "valid" || orders_data?.status === "processing") {
-        const doneList = rawList.map((it: any) => ({...it, flag: 4}));
-        await saves.updateDB(env.DB_CF, "Apply", {
-            data: JSON.stringify(orders_data),
-            list: JSON.stringify(doneList),
-            flag: 4,
-            text: "域名验证通过，正在签发证书",
-        }, {uuid: order_info['uuid']});
-        return {"texts": "域名验证通过"};
+    let author_save: Record<string, Record<string, any>>;
+    let orders_data: any = orders_text;
+
+    if (ctx?.fromSetApply && ctx?.authorSave) {
+        // 紧接 setApply 执行：直接复用刚拉取的授权与挑战，省去重复 getOrder + getAuthorizations 请求
+        author_save = ctx.authorSave;
+    } else {
+        orders_data = await client_data.getOrder(orders_text);
+        if (orders_data?.status === "ready" || orders_data?.status === "valid" || orders_data?.status === "processing") {
+            const doneList = rawList.map((it: any) => ({...it, flag: 4}));
+            await saves.updateDB(env.DB_CF, "Apply", {
+                data: JSON.stringify(orders_data),
+                list: JSON.stringify(doneList),
+                flag: 4,
+                text: "域名验证通过，正在签发证书",
+            }, {uuid: order_info['uuid']});
+            if (ctx) ctx.fromDnsAuthy = true;
+            return {"texts": "域名验证通过"};
+        }
+        author_save = await getAuthy(client_data, orders_data, rawList);
     }
 
-    const author_save: Record<string, Record<string, any>> = await getAuthy(client_data, orders_data, rawList);
-
-    // 针对 cf-direct 刚写入的 TXT 记录做短轮询等待生效（最多 6 次、每次间隔 2 秒，总计约 10 秒）
+    // 针对 cf-direct 刚写入的 TXT 记录：若紧接 setApply，先等待 2.5 秒让 CF 边缘完成同步，避免第 0 秒空查浪费 subrequests
     const hasAutoDirect = rawList.some((it: any) => it?.type === "dns-auto" && it?.mode === "cf-direct");
-    const maxAttempts = hasAutoDirect ? 6 : 2;
+    if (hasAutoDirect && ctx?.fromSetApply) {
+        await sleep(2500);
+    }
+    const maxAttempts = hasAutoDirect ? 5 : 2;
     const readyMap = new Map<string, boolean>();
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -757,14 +799,22 @@ export async function dnsAuthy(env: Bindings, order_user: any, order_info: any) 
         await cleanupOrderDnsRecords(env, {uuid: order_info['uuid'], list: JSON.stringify(domain_save)});
     }
 
+    if (status_flag === 4 && ctx) {
+        ctx.fromDnsAuthy = true;
+    }
+
     return {"texts": status_text, "flag": status_flag};
 }
 
 // 完成证书申请 #######################################################################################################
-export async function getCerts(env: Bindings, order_user: any, order_info: any) {
+export async function getCerts(env: Bindings, order_user: any, order_info: any, ctx?: ProcessContext) {
     const orders_text: any = JSON.parse(order_info['data']);
-    const client_data: any = await getStart(env, order_user, order_info);
-    let orders_data: any = await client_data.getOrder(orders_text);
+    const client_data: any = ctx?.client ?? await getStart(env, order_user, order_info);
+    if (ctx) ctx.client = client_data;
+    // 若紧接 dnsAuthy 且 orders_text 已经是 ready/valid，直接复用，省掉 1 次 getOrder
+    let orders_data: any = (ctx?.fromDnsAuthy && (orders_text?.status === "ready" || orders_text?.status === "valid"))
+        ? orders_text
+        : await client_data.getOrder(orders_text);
 
     console.log('[getCerts] order status:', orders_data?.status);
 
@@ -825,12 +875,12 @@ export async function getCerts(env: Bindings, order_user: any, order_info: any) 
         }, {uuid: order_info['uuid']});
     }
 
-    // 若处于 processing，短轮询等待 CA 出证（通常 1~4 秒即可完成，无需卡死等人工再点）
+    // 若处于 processing，短轮询等待 CA 出证（每次间隔 3 秒、最多 4 次，配合 nonce 复用仅消耗 1~4 个 subrequests）
     if (orders_data.status === 'processing' || orders_data.status === 'ready') {
-        for (let i = 0; i < 6; i++) {
-            await sleep(2000);
+        for (let i = 0; i < 4; i++) {
+            await sleep(3000);
             orders_data = await client_data.getOrder(orders_data);
-            console.log(`[getCerts] poll ${i + 1}/6 status:`, orders_data?.status);
+            console.log(`[getCerts] poll ${i + 1}/4 status:`, orders_data?.status);
             if (orders_data.status === 'valid' || orders_data.status === 'invalid') break;
         }
         await saves.updateDB(env.DB_CF, "Apply", {
@@ -1107,7 +1157,10 @@ async function dnsCheck(author_save: any, domain_item: any): Promise<boolean> {
     // 1) 方案 B（Cloudflare 直连 TXT）或 手动 TXT（dns-self）
     if (domain_item.type !== "dns-auto" || domain_item.mode === "cf-direct") {
         const recordName = `_acme-challenge.${cleanDomain}`;
-        const records = await query.queryDNS(recordName, "TXT");
+        // cf-direct 记录写在 Cloudflare DNS 上，直接查询 Cloudflare DoH（1 次请求即拿到最新值，节省 subrequests）
+        const records = domain_item.mode === "cf-direct"
+            ? await query.queryDNS(recordName, "TXT", "https://cloudflare-dns.com/dns-query")
+            : await query.queryDNS(recordName, "TXT");
         return records.some((r) => String(r.data || "").trim() === expectedAuth);
     }
 

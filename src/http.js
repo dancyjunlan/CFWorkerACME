@@ -36,6 +36,9 @@ class HttpClient {
         this.directoryCache = null;
         this.directoryMaxAge = 86400;
         this.directoryTimestamp = 0;
+        // RFC 8555 §6.5.1：缓存上一次 ACME 响应头返回的 replay-nonce，
+        // 避免每次 signedRequest 都额外发一次 HEAD /newNonce，直接将 subrequest 数量减半。
+        this.lastNonce = null;
     }
 
     /**
@@ -94,6 +97,9 @@ class HttpClient {
             }
         }
         resp.headers = headers
+        if (headers['replay-nonce']) {
+            this.lastNonce = headers['replay-nonce'];
+        }
 
         log(`RESP ${resp.status} ${method} ${url}`);
         // return new_resp;
@@ -320,7 +326,12 @@ class HttpClient {
         includeExternalAccountBinding = false
     } = {}, attempts = 0) {
         if (!nonce) {
-            nonce = await this.getNonce();
+            if (this.lastNonce) {
+                nonce = this.lastNonce;
+                this.lastNonce = null;
+            } else {
+                nonce = await this.getNonce();
+            }
         }
 
         /* External account binding */
@@ -341,6 +352,7 @@ class HttpClient {
         /* Retry on bad nonce - https://datatracker.ietf.org/doc/html/rfc8555#section-6.5 */
         if (resp.data && resp.data.type && (resp.status === 400) && (resp.data.type === 'urn:ietf:params:acme:error:badNonce') && (attempts < this.maxBadNonceRetries)) {
             nonce = resp.headers['replay-nonce'] || null;
+            this.lastNonce = null;
             attempts += 1;
 
             log(`Caught invalid nonce error, retrying (${attempts}/${this.maxBadNonceRetries}) signed request to: ${url}`);
