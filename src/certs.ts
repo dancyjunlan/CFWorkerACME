@@ -118,9 +118,13 @@ export async function cleanupOrderDnsRecords(env: Bindings, order_info: any): Pr
     for (const item of items) {
         if (item?.cf_zone_id && item?.cf_record_id) {
             try {
-                await agent.deleteTxtRecord(env, item.cf_zone_id, item.cf_record_id);
-                item.cf_record_id = "";
-                changed = true;
+                const delRes = await agent.deleteTxtRecord(env, item.cf_zone_id, item.cf_record_id);
+                if (delRes.success) {
+                    item.cf_record_id = "";
+                    changed = true;
+                } else {
+                    console.error("[cleanupOrderDnsRecords] delete failed:", item?.name, delRes.error);
+                }
             } catch (err) {
                 console.error("[cleanupOrderDnsRecords] failed:", item?.name, err);
             }

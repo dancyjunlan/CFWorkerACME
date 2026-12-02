@@ -144,7 +144,7 @@ export async function cleanDNS(env: any) {
 
     let counter = 0;
     const nowDate = Date.now();
-    const maxAgeMs = 7 * 24 * 60 * 60 * 1000;
+    const maxAgeMs = 24 * 60 * 60 * 1000;
 
     for (const zoneId of zoneIds) {
         const listResp = await listTxtRecords(env, zoneId);
