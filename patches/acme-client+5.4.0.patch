@@ -1,8 +1,8 @@
 diff --git a/node_modules/acme-client/src/http.js b/node_modules/acme-client/src/http.js
-index 0e1b4dc..58238b5 100644
+index 0e1b4dc..d87fe2b 100644
 --- a/node_modules/acme-client/src/http.js
 +++ b/node_modules/acme-client/src/http.js
-@@ -2,10 +2,15 @@
+@@ -2,10 +2,16 @@
   * ACME HTTP client
   */
  
@@ -18,29 +18,60 @@ index 0e1b4dc..58238b5 100644
 +// 以便在 Cloudflare Workers 等无 Node http adapter 的环境下正常工作。
 +// 因此这里不再 require('./axios')，避免在 Workers 环境意外触发
 +// axios 默认 http adapter 导致 "adapter http is not available in the build" 错误。
-+import xior from 'xior';
++const _xiorMod = require('xior');
++const xior = _xiorMod && _xiorMod.default ? _xiorMod.default : _xiorMod;
  
  /**
   * ACME HTTP client
-@@ -45,7 +50,7 @@ class HttpClient {
+@@ -44,23 +50,55 @@ class HttpClient {
+     async request(url, method, opts = {}) {
          opts.url = url;
          opts.method = method;
++        // xior 使用 validateResponse（而非 axios 的 validateStatus）控制非 2xx 是否抛错；
++        // acme-client 依赖拿到 400 badNonce / 4xx 响应对象来执行重试和 RFC 8555 错误解析。
          opts.validateStatus = null;
 -
++        opts.validateResponse = () => true;
 +        console.log("Request URL: " + opts.url)
          /* Headers */
          if (typeof opts.headers === 'undefined') {
              opts.headers = {};
-@@ -55,12 +60,18 @@ class HttpClient {
+         }
+ 
+-        opts.headers['Content-Type'] = 'application/jose+json';
++        if (String(method || '').toLowerCase() === 'post') {
++            opts.headers['Content-Type'] = 'application/jose+json';
++        }
  
          /* Request */
          log(`HTTP request: ${method} ${url}`);
 -        const resp = await axios.request(opts);
 +        // const resp = await axios.request(opts);
-+        let resp = await xior.request(opts);
++        // xior 遇到非 2xx（例如常见的 400 badNonce）会抛出 XiorError，
++        // 需从 err.response 取回完整响应对象交给 acme-client 做 badNonce 重试与错误解析。
++        let resp;
++        try {
++            resp = await xior.request(opts);
++        } catch (err) {
++            if (err && err.response) {
++                resp = err.response;
++            } else {
++                throw err;
++            }
++        }
 +        const headers = {};
-+        for (const [key, value] of resp.headers) {
-+            headers[key] = value;
++        if (resp.headers && typeof resp.headers.forEach === 'function') {
++            resp.headers.forEach((value, key) => {
++                headers[String(key).toLowerCase()] = value;
++            });
++        } else if (resp.headers && typeof resp.headers[Symbol.iterator] === 'function') {
++            for (const [key, value] of resp.headers) {
++                headers[String(key).toLowerCase()] = value;
++            }
++        } else if (resp.headers && typeof resp.headers === 'object') {
++            for (const [key, value] of Object.entries(resp.headers)) {
++                headers[String(key).toLowerCase()] = value;
++            }
 +        }
 +        resp.headers = headers
  
@@ -52,7 +83,7 @@ index 0e1b4dc..58238b5 100644
      /**
       * Get ACME provider directory
       *
-@@ -117,7 +128,7 @@ class HttpClient {
+@@ -117,7 +155,7 @@ class HttpClient {
      async getNonce() {
          const url = await this.getResourceUrl('newNonce');
          const resp = await this.request(url, 'head');
@@ -61,7 +92,7 @@ index 0e1b4dc..58238b5 100644
          if (!resp.headers['replay-nonce']) {
              throw new Error('Failed to get nonce from ACME provider');
          }
-@@ -171,8 +182,8 @@ class HttpClient {
+@@ -171,8 +209,8 @@ class HttpClient {
       * @returns {object} Signed HTTP request body
       */
  
@@ -72,7 +103,7 @@ index 0e1b4dc..58238b5 100644
  
          /* Nonce */
          if (nonce) {
-@@ -183,8 +194,7 @@ class HttpClient {
+@@ -183,8 +221,7 @@ class HttpClient {
          /* KID or JWK */
          if (kid) {
              header.kid = kid;
@@ -82,7 +113,7 @@ index 0e1b4dc..58238b5 100644
              header.jwk = this.getJwk();
          }
  
-@@ -207,8 +217,8 @@ class HttpClient {
+@@ -207,8 +244,8 @@ class HttpClient {
       * @returns {object} Signed HMAC request body
       */
  
@@ -93,7 +124,7 @@ index 0e1b4dc..58238b5 100644
  
          /* Signature */
          const signer = createHmac('SHA256', Buffer.from(hmacKey, 'base64')).update(`${result.protected}.${result.payload}`, 'utf8');
-@@ -230,7 +240,7 @@ class HttpClient {
+@@ -230,7 +267,7 @@ class HttpClient {
       * @returns {object} JWS request body
       */
  
@@ -102,7 +133,7 @@ index 0e1b4dc..58238b5 100644
          const jwk = this.getJwk();
          let headerAlg = 'RS256';
          let signerAlg = 'SHA256';
-@@ -242,15 +252,14 @@ class HttpClient {
+@@ -242,15 +279,14 @@ class HttpClient {
              if (jwk.crv === 'P-384') {
                  headerAlg = 'ES384';
                  signerAlg = 'SHA384';
@@ -120,7 +151,7 @@ index 0e1b4dc..58238b5 100644
          const signer = createSign(signerAlg).update(`${result.protected}.${result.payload}`, 'utf8');
  
          /* Signature - https://stackoverflow.com/questions/39554165 */
-@@ -278,7 +287,11 @@ class HttpClient {
+@@ -278,7 +314,11 @@ class HttpClient {
       * @returns {Promise<object>} HTTP response
       */
  
@@ -133,7 +164,7 @@ index 0e1b4dc..58238b5 100644
          if (!nonce) {
              nonce = await this.getNonce();
          }
-@@ -290,13 +303,13 @@ class HttpClient {
+@@ -290,13 +330,13 @@ class HttpClient {
                  const eabKid = this.externalAccountBinding.kid;
                  const eabHmacKey = this.externalAccountBinding.hmacKey;
  
@@ -150,7 +181,7 @@ index 0e1b4dc..58238b5 100644
  
          /* Retry on bad nonce - https://datatracker.ietf.org/doc/html/rfc8555#section-6.5 */
          if (resp.data && resp.data.type && (resp.status === 400) && (resp.data.type === 'urn:ietf:params:acme:error:badNonce') && (attempts < this.maxBadNonceRetries)) {
-@@ -304,7 +317,7 @@ class HttpClient {
+@@ -304,7 +344,7 @@ class HttpClient {
              attempts += 1;
  
              log(`Caught invalid nonce error, retrying (${attempts}/${this.maxBadNonceRetries}) signed request to: ${url}`);

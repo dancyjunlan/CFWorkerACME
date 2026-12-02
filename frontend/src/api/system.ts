@@ -32,6 +32,9 @@ export interface BootstrapInfo {
     provider: string;
     site_key: string;
   };
+  dcv_configured?: boolean;
+  dcv_agent_configured?: boolean;
+  ca_enabled?: Record<string, boolean>;
 }
 
 /**

@@ -23,6 +23,11 @@ export interface DomainItem {
   text?: string;
   auth?: string;
   auto?: string;
+  token?: string;
+  mode?: 'cf-direct' | 'dcv-cname';
+  cf_zone_id?: string;
+  cf_record_id?: string;
+  cf_record_name?: string;
 }
 
 /** 证书主体 */

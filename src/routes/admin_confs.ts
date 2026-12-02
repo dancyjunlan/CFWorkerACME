@@ -47,8 +47,10 @@ const ALLOWED_KEYS: string[] = [
     "MONTHLY_APPLY_LIMIT",
     // 开放 API ------------------------------------------
     "API_RATE_LIMIT",
-    // DCV（Cloudflare DNS 代理）------------------------
+    // DCV（Cloudflare DNS 自动验证 / 代理）--------------
     "DCV_AGENT", "DCV_EMAIL", "DCV_TOKEN", "DCV_ZONES",
+    // Let's Encrypt 自定义目录 / 反代地址 ---------------
+    "LE_DIRECTORY",
     // 证书提供商 · Google Trust Services --------------
     "GTS_useIt", "GTS_keyMC", "GTS_keyID", "GTS_KeyTS",
     // 证书提供商 · SSL.com ----------------------------
@@ -232,6 +234,30 @@ export async function handleCaptchaTest(c: Context<{ Bindings: Bindings }>): Pro
     }
 }
 
+/** POST /admin/confs/cf/test —— Cloudflare API Token 连通性与 Zone 权限测试 */
+export async function handleCfTest(c: Context<{ Bindings: Bindings }>): Promise<Response> {
+    try {
+        const {verifyCloudflareToken} = await import("../agent");
+        const res = await verifyCloudflareToken(c.env);
+        if (res.ok) {
+            return c.json({
+                flags: 0,
+                texts: res.message,
+                auth_mode: res.authMode,
+                zones: res.zones,
+            });
+        }
+        return c.json({
+            flags: 6,
+            texts: res.message,
+            auth_mode: res.authMode,
+            zones: res.zones,
+        }, 400);
+    } catch (e: any) {
+        return c.json({flags: 7, texts: "测试失败：" + (e?.message ?? String(e))}, 500);
+    }
+}
+
 /** 挂载 */
 export function mountAdminConfsRoutes(app: Hono<{ Bindings: Bindings }>): void {
     app.use("/admin/confs", adminMiddleware);
@@ -241,6 +267,7 @@ export function mountAdminConfsRoutes(app: Hono<{ Bindings: Bindings }>): void {
     app.delete("/admin/confs/:name", handleDeleteConf);
     app.post("/admin/confs/mail/test", handleMailTest);
     app.post("/admin/confs/captcha/test", handleCaptchaTest);
+    app.post("/admin/confs/cf/test", handleCfTest);
 }
 
 export const ADMIN_CONF_KEYS = ALLOWED_KEYS;

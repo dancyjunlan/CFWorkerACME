@@ -21,24 +21,24 @@ export const SIGN_SHORT_MAP: Record<string, string> = {
 
 export const SIGN_OPTIONS = [
   {
-    value: 'google-trust',
-    label: 'Google Trust Service',
-    desc: '优先使用，不支持中文域名',
-  },
-  {
     value: 'lets-encrypt',
     label: "Let's Encrypt Global",
-    desc: '失败备用，申请速度较慢',
+    desc: '免配置推荐，支持泛域名与自动续期',
+  },
+  {
+    value: 'google-trust',
+    label: 'Google Trust Service',
+    desc: '需在后台配置 GTS EAB 凭据，不支持中文域名',
   },
   {
     value: 'zeroca-trust',
     label: 'ZeroSSL Free Service',
-    desc: '失败备用，申请速度较慢',
+    desc: '需在后台配置 ZeroSSL EAB 凭据',
   },
   {
     value: 'sslcom-trust',
     label: 'SSL.com Free Service',
-    desc: '失败备用，申请速度较慢',
+    desc: '需在后台配置 SSL.com EAB 凭据',
   },
 ];
 
@@ -94,13 +94,13 @@ export const FLAG_PULSE: Record<
 // 验证方式
 export const AUTH_MAP: Record<string, string> = {
   'dns-self': 'TXT 手动验证',
-  'web-self': 'WEB 手动验证',
-  'dns-auto': 'TXT 自动验证',
+  'web-self': 'WEB 文件验证',
+  'dns-auto': 'Cloudflare 自动验证',
 };
 
 export const AUTH_OPTIONS = [
+  { value: 'dns-auto', label: 'Cloudflare 自动 DNS' },
   { value: 'dns-self', label: 'DNS TXT 手动' },
-  { value: 'dns-auto', label: 'DNS CNAME 自动' },
   { value: 'web-self', label: 'WEB 文件验证' },
 ];
 

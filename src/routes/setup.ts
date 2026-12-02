@@ -53,6 +53,17 @@ export interface BootstrapResult {
         provider: string;
         site_key: string;
     };
+    /** 是否已配置 Cloudflare API Token（可用于自动 DNS 验证） */
+    dcv_configured: boolean;
+    /** 是否已配置 DCV CNAME 代理域名 */
+    dcv_agent_configured: boolean;
+    /** 各 CA 是否已就绪（启用且具备必要凭据） */
+    ca_enabled: {
+        "lets-encrypt": boolean;
+        "google-trust": boolean;
+        "zeroca-trust": boolean;
+        "sslcom-trust": boolean;
+    };
 }
 
 /** SHA256 工具 */
@@ -116,6 +127,33 @@ export async function handleBootstrap(c: Context<{ Bindings: Bindings }>): Promi
         (await safeRead(env, "CERT_CAPTCHA_SITE_KEY")) ||
         "";
 
+    // DCV / Cloudflare DNS 自动验证配置状态
+    const dcvToken = ((await safeRead(env, "DCV_TOKEN")) ?? "").trim();
+    const dcvAgent = ((await safeRead(env, "DCV_AGENT")) ?? "").trim();
+
+    // 各 CA 可用状态：必须既开启开关又配置了完整的 EAB / 账户私钥凭据
+    const [
+        gtsUse, gtsKey, gtsId, gtsMc,
+        sslUse, sslKey, sslId, sslMc,
+        zroUse, zroKey, zroId, zroMc,
+    ] = await Promise.all([
+        safeReadBool(env, "GTS_useIt", false),
+        safeRead(env, "GTS_KeyTS"),
+        safeRead(env, "GTS_keyID"),
+        safeRead(env, "GTS_keyMC"),
+        safeReadBool(env, "SSL_useIt", false),
+        safeRead(env, "SSL_KeyTS"),
+        safeRead(env, "SSL_keyID"),
+        safeRead(env, "SSL_keyMC"),
+        safeReadBool(env, "ZRO_useIt", false),
+        safeRead(env, "ZRO_KeyTS"),
+        safeRead(env, "ZRO_keyID"),
+        safeRead(env, "ZRO_keyMC"),
+    ]);
+
+    const hasCreds = (k: string | null, id: string | null, mc: string | null) =>
+        !!(k && k.trim() && id && id.trim() && mc && mc.trim());
+
     const payload: BootstrapResult = {
         initialized,
         site_title: siteTitle,
@@ -135,6 +173,14 @@ export async function handleBootstrap(c: Context<{ Bindings: Bindings }>): Promi
             enabled: baseCaptchaEnabled,
             provider: captchaProvider,
             site_key: captchaSiteKey,
+        },
+        dcv_configured: dcvToken.length > 0,
+        dcv_agent_configured: dcvAgent.length > 0,
+        ca_enabled: {
+            "lets-encrypt": true,
+            "google-trust": gtsUse && hasCreds(gtsKey, gtsId, gtsMc),
+            "zeroca-trust": zroUse && hasCreds(zroKey, zroId, zroMc),
+            "sslcom-trust": sslUse && hasCreds(sslKey, sslId, sslMc),
         },
     };
     return c.json(payload, 200);
@@ -243,8 +289,8 @@ export async function handleSetup(c: Context<{ Bindings: Bindings }>): Promise<R
             "MAIL_KEYS", "MAIL_SEND",
             // 验证码
             "AUTH_KEYS", "SITE_KEYS",
-            // DCV
-            "DCV_AGENT", "DCV_EMAIL", "DCV_TOKEN", "DCV_ZONES",
+            // DCV & Let's Encrypt
+            "DCV_AGENT", "DCV_EMAIL", "DCV_TOKEN", "DCV_ZONES", "LE_DIRECTORY",
             // CA - Google Trust
             "GTS_useIt", "GTS_keyMC", "GTS_keyID", "GTS_KeyTS",
             // CA - SSL.com

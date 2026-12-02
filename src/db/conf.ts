@@ -63,9 +63,11 @@ export async function readConf(
     }
 
     // 3) 回退 env
-    if (value === null || value === undefined) {
+    // 注意：历史迁移曾将凭据类配置以空字符串 "" 播种进 Confs 表，
+    // 因此当 Confs 为 null / undefined / "" 时，若 env 中存在非空值则回退使用 env。
+    if (value === null || value === undefined || value === "") {
         const fromEnv = env?.[envKey ?? name];
-        if (typeof fromEnv === "string" && fromEnv.length > 0) value = fromEnv;
+        if (typeof fromEnv === "string" && fromEnv.trim().length > 0) value = fromEnv;
     }
 
     // 4) 回退默认值

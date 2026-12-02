@@ -43,6 +43,7 @@ export default function OrderActions({
   const isPending = order.flag >= 0 && order.flag < 5;
   const isVerifiable = order.flag === 2;
   const isSigned = order.flag === 5;
+  const isFailed = order.flag < 0;
   const hasCert = !!order.cert;
   const hasKey = !!order.keys;
 
@@ -118,6 +119,40 @@ export default function OrderActions({
             }
           >
             撤销申请
+          </Button>
+        </>
+      )}
+
+      {isFailed && (
+        <>
+          <Button
+            type="primary"
+            size="large"
+            icon={<RotateCcw size={16} />}
+            loading={operating}
+            disabled={operating}
+            onClick={() =>
+              onAction('reload', undefined, {
+                confirm: '确认重新发起此订单的验证与签发流程？',
+              })
+            }
+          >
+            重新申请
+          </Button>
+          <Button
+            danger
+            size="large"
+            icon={<XCircle size={16} />}
+            loading={operating}
+            disabled={operating}
+            onClick={() =>
+              onAction('cancel', undefined, {
+                confirm: '确认删除此失效订单？',
+                danger: true,
+              })
+            }
+          >
+            删除订单
           </Button>
         </>
       )}

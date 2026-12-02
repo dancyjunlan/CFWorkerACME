@@ -26,6 +26,10 @@ export async function getAcmeClient(
 ): Promise<acme.Client> {
     const sign = String(order.sign ?? "lets-encrypt");
     let url = ACME_URL[sign];
+    if (sign === "lets-encrypt") {
+        const customLeDir = ((await readConf(env as any, "LE_DIRECTORY")) ?? "").trim();
+        if (customLeDir) url = customLeDir;
+    }
 
     // 从 Confs 读取三家 CA 的账户凭据（回退 env / 默认值）
     const [GTS_KeyTS, GTS_keyID, GTS_keyMC,

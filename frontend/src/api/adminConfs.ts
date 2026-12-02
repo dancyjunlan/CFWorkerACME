@@ -38,3 +38,7 @@ export async function testMail(to: string) {
 export async function testCaptcha(token: string) {
   return await apiPost('/admin/confs/captcha/test', { token });
 }
+
+export async function testCloudflare() {
+  return await apiPost('/admin/confs/cf/test', {});
+}

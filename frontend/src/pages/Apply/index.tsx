@@ -54,12 +54,12 @@ interface FormState {
   };
 }
 
-const DEFAULT_DOMAIN = (): DomainRowForm => ({
+const DEFAULT_DOMAIN = (defaultVerify: DomainRowForm['verification'] = 'dns-self'): DomainRowForm => ({
   id: Math.random().toString(36).slice(2),
   domain: '',
   wildcard: false,
   includeRoot: true,
-  verification: 'dns-self',
+  verification: defaultVerify,
   isIP: false,
 });
 
@@ -105,13 +105,30 @@ export default function Apply() {
       });
   }, []);
 
+  const dcvConfigured = !!bootstrap?.dcv_configured;
+  const defaultVerifyMode: DomainRowForm['verification'] = dcvConfigured ? 'dns-auto' : 'dns-self';
+
   const [state, setState] = useState<FormState>({
-    domains: [DEFAULT_DOMAIN()],
-    ca: 'google-trust',
+    domains: [DEFAULT_DOMAIN(defaultVerifyMode)],
+    ca: 'lets-encrypt',
     auto_renew: true,
     encryption: 'eccp256',
     subject: {},
   });
+
+  // 当 bootstrap 异步加载完毕且检测到已配置 Cloudflare Token 时，将尚未填写域名的默认行切换为 dns-auto
+  useEffect(() => {
+    if (!bootstrap?.dcv_configured) return;
+    setState((s) => {
+      if (s.domains.length === 1 && !s.domains[0].domain && !s.domains[0].isIP && s.domains[0].verification === 'dns-self') {
+        return {
+          ...s,
+          domains: [{ ...s.domains[0], verification: 'dns-auto' }],
+        };
+      }
+      return s;
+    });
+  }, [bootstrap?.dcv_configured]);
 
   const updateDomains = (domains: DomainRowForm[]) =>
     setState((s) => ({ ...s, domains }));
@@ -345,7 +362,7 @@ export default function Apply() {
                 <DomainSection
                   domains={state.domains}
                   onChange={updateDomains}
-                  defaultRow={DEFAULT_DOMAIN}
+                  defaultRow={() => DEFAULT_DOMAIN(defaultVerifyMode)}
                 />
               )}
               {step === 1 && (

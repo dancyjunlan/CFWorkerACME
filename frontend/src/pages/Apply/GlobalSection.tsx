@@ -2,6 +2,7 @@ import { Segmented, Switch } from 'antd';
 import { Cpu, Shield, ZapOff } from 'lucide-react';
 import SectionHeader from '@components/Layout/SectionHeader';
 import { SIGN_OPTIONS, TYPE_OPTIONS } from '@utils/constants';
+import { useBootstrapStore } from '@stores/useBootstrapStore';
 import styles from './Apply.module.css';
 
 export interface GlobalSectionProps {
@@ -17,6 +18,12 @@ export default function GlobalSection({
   encryption,
   onChange,
 }: GlobalSectionProps) {
+  const caEnabled = useBootstrapStore((s) => s.info?.ca_enabled);
+  const availableOptions = SIGN_OPTIONS.filter((opt) => {
+    if (!caEnabled) return true;
+    return caEnabled[opt.value] !== false;
+  });
+
   return (
     <div className={styles.section}>
       <SectionHeader
@@ -30,7 +37,7 @@ export default function GlobalSection({
           <Shield size={13} /> 证书厂商
         </label>
         <div className={styles.caGrid}>
-          {SIGN_OPTIONS.map((opt) => (
+          {availableOptions.map((opt) => (
             <button
               type="button"
               key={opt.value}

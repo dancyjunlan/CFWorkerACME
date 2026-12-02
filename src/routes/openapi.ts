@@ -142,7 +142,20 @@ async function handleCreateOrder(c: Context<{ Bindings: Bindings }>): Promise<Re
         text: "订单提交成功（来自 API）",
     } as ApplyRow);
 
-    return c.json({code: "OK", message: "已创建", uuid}, 200);
+    // 立即尝试推进一次状态机（支持 dns-auto 一键自动签发）
+    let warning: string | undefined;
+    try {
+        const certs = await import("../certs");
+        await certs.processOne(c.env, uuid);
+        const fresh = await dao.getApply(uuid);
+        if (fresh && (Number(fresh.flag) < 0 || Number(fresh.flag) === 1)) {
+            warning = fresh.text || "订单推进受阻";
+        }
+    } catch (e: any) {
+        warning = e?.message ?? String(e);
+    }
+
+    return c.json({code: "OK", message: warning ? `已创建，但处理提示：${warning}` : "已创建", uuid, warning}, 200);
 }
 
 function randomUuid(lens: number): string {

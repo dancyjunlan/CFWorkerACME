@@ -1,22 +1,32 @@
 import * as acme from 'acme-client';
 import {Client} from "acme-client";
-import * as saves from './saves'
-import * as index from './index'
+import * as saves from './saves';
 import * as agent from "./agent";
 import * as query from "./query";
-import {Bindings} from './index'
+import {Bindings} from './index';
 import {hmacSHA2} from "./users";
-import {errors} from "wrangler";
 import {readConf} from "./db/conf";
-
+// @ts-ignore - nodejs_compat 下 Cloudflare Workers 提供 crypto 模块
+import {generateKeyPairSync} from "crypto";
 
 const acme_url_map: Record<string, any> = {
     "lets-encrypt": acme.directory.letsencrypt.production,
-    // "lets-encrypt": "https://encrys.524228.xyz/directory",
     "google-trust": acme.directory.google.production,
     "bypass-trust": acme.directory.buypass.production,
     "zeroca-trust": acme.directory.zerossl.production,
     "sslcom-trust": "https://acme.ssl.com/sslcom-dv-",
+};
+
+const CA_LABEL_MAP: Record<string, string> = {
+    "lets-encrypt": "Let's Encrypt",
+    "google-trust": "Google Trust Services",
+    "bypass-trust": "Buypass",
+    "zeroca-trust": "ZeroSSL",
+    "sslcom-trust": "SSL.com",
+};
+
+function sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 // 错误消息提取 ====================================================================================
@@ -53,7 +63,6 @@ export function extractAcmeError(e: any): string {
                 const core = [detail, subText].filter(Boolean).join(" | ");
                 if (core) return (type ? `${core} (${type})` : core) + ctx;
                 if (type) return type + ctx;
-                // 无 detail/type 时，把对象序列化做兜底
                 try {
                     const jsonStr = JSON.stringify(data);
                     if (jsonStr && jsonStr !== "{}") return jsonStr + ctx;
@@ -62,7 +71,6 @@ export function extractAcmeError(e: any): string {
             // 2) 纯文本响应（典型：Cloudflare 网关返回的 `error code: 525` 等）
             if (typeof data === "string" && data.trim()) {
                 const text = data.trim();
-                // 识别 Cloudflare 错误码，给出更友好的中文提示
                 const cfMatch = text.match(/error code:\s*(\d{3,4})/i);
                 if (cfMatch) {
                     const code = cfMatch[1];
@@ -72,7 +80,7 @@ export function extractAcmeError(e: any): string {
                         "522": "源站连接超时",
                         "523": "源站不可达",
                         "524": "源站响应超时",
-                        "525": "SSL 握手失败（源站 TLS 配置异常）",
+                        "525": "SSL 握手失败（可在系统管理中配置 LE_DIRECTORY 反代地址或关闭域名的严格 TLS 兼容项）",
                         "526": "源站 SSL 证书无效",
                         "527": "Railgun 连接中断",
                     };
@@ -95,44 +103,142 @@ export function extractAcmeError(e: any): string {
     }
 }
 
-// 整体处理进程 ====================================================================================
+/**
+ * 精准清理单个订单之前在 Cloudflare 上创建的临时 ACME TXT 记录。
+ * 只清理保存在 domain_item.cf_zone_id + cf_record_id 中的记录，不误删无关记录。
+ */
+export async function cleanupOrderDnsRecords(env: Bindings, order_info: any): Promise<any[]> {
+    let items: any[] = [];
+    try {
+        items = JSON.parse(order_info?.list || "[]") || [];
+    } catch {
+        return [];
+    }
+    let changed = false;
+    for (const item of items) {
+        if (item?.cf_zone_id && item?.cf_record_id) {
+            try {
+                await agent.deleteTxtRecord(env, item.cf_zone_id, item.cf_record_id);
+                item.cf_record_id = "";
+                changed = true;
+            } catch (err) {
+                console.error("[cleanupOrderDnsRecords] failed:", item?.name, err);
+            }
+        }
+    }
+    if (changed && order_info?.uuid) {
+        try {
+            await saves.updateDB(env.DB_CF, "Apply", {list: JSON.stringify(items)}, {uuid: order_info.uuid});
+        } catch (err) {
+            console.error("[cleanupOrderDnsRecords] save list failed:", err);
+        }
+    }
+    return items;
+}
+
+// 整体处理进程（供 Cron 定时任务与 /tasks/ 调用） =================================================
 export async function Processing(env: Bindings) {
-    let order_list: any = await saves.selectDB(env.DB_CF, "Apply", {flag: {value: 5, op: "!="}});
-    let result: any[] = []
-    for (const id in order_list) { // 获取信息 ==================================================================
-        let order_info = order_list[id]; // 获取当前订单详细情况
-        let order_mail = order_info['mail']; // 当前订单用户邮箱
-        let order_user: any = (await saves.selectDB( // 查询申请者信息
-            env.DB_CF, "Users", {mail: {value: order_mail}}))[0]; // 按不同阶段分配程序处理 ========================
-        if (order_info['flag'] == 0) result.push(await newApply(env, order_user, order_info));// 执行创建订单操作
-        if (order_info['flag'] == 1) result.push(await setApply(env, order_user, order_info));// 自动执行域名代理
-        if (order_info['flag'] == 2) result.push(await opDomain(env, order_user, order_info, []));// 自动验证域名
-        if (order_info['flag'] == 3) result.push(await dnsAuthy(env, order_user, order_info));// 自动执行域名验证
-        if (order_info['flag'] == 4) result.push(await getCerts(env, order_user, order_info));// 自动执行获取证书
-    } // ========================================================================================================
+    let result: any[] = [];
+
+    // 1) 推进所有未完成订单（排除已失效 -1 与已完成 5）
+    const activeOrders: any[] = await saves.selectDB(env.DB_CF, "Apply", {flag: {value: 5, op: "!="}});
+    for (const order_info of activeOrders) {
+        const flag = Number(order_info?.flag);
+        const uuid = String(order_info?.uuid || "");
+        if (!uuid || flag < 0) continue;
+        try {
+            if (flag === 0 || flag === 3 || flag === 4) {
+                const stepRes = await processOne(env, uuid);
+                result.push({uuid, flag, steps: stepRes});
+            } else if (flag === 2) {
+                // 若其中存在已手动标记为待验证（flag=3）或全部为 dns-auto 且已配好记录的域名，执行验证推进
+                let listItems: any[] = [];
+                try {
+                    listItems = JSON.parse(order_info.list || "[]") || [];
+                } catch { /* ignore */ }
+                const hasVerifying = listItems.some((it: any) => Number(it?.flag) === 3);
+                if (hasVerifying) {
+                    const order_user: any = (await saves.selectDB(
+                        env.DB_CF, "Users", {mail: {value: order_info.mail}}
+                    ))[0];
+                    if (order_user) {
+                        const r = await opDomain(env, order_user, order_info, []);
+                        result.push({uuid, flag, res: r});
+                    }
+                }
+            }
+        } catch (err) {
+            console.error(`[Processing] order ${uuid} (flag=${flag}) failed:`, err);
+            result.push({uuid, flag, error: extractAcmeError(err)});
+        }
+    }
+
+    // 2) 自动续期：扫描已签发（flag=5）、开启 auto、且剩余有效期 <= 7 天的 dns-auto 订单
+    const signedOrders: any[] = await saves.selectDB(env.DB_CF, "Apply", {flag: {value: 5}});
+    const now = Date.now();
+    const renewWindowMs = 7 * 24 * 60 * 60 * 1000;
+    for (const order_info of signedOrders) {
+        const autoRaw = order_info?.auto;
+        const autoOn = autoRaw === 1 || autoRaw === true || autoRaw === "1" || autoRaw === "true";
+        const nextTs = Number(order_info?.next || 0);
+        if (!autoOn || nextTs <= 0 || nextTs - now > renewWindowMs) continue;
+
+        let listItems: any[] = [];
+        try {
+            listItems = JSON.parse(order_info.list || "[]") || [];
+        } catch {
+            continue;
+        }
+        // 仅对全部为 dns-auto 的订单执行无人值守自动续期
+        if (listItems.length === 0 || !listItems.every((it: any) => it?.type === "dns-auto")) continue;
+
+        const uuid = String(order_info.uuid);
+        try {
+            const resetList = listItems.map((it: any) => ({
+                ...it,
+                flag: 0,
+                auth: "",
+                text: "",
+                cf_record_id: "",
+            }));
+            await saves.updateDB(env.DB_CF, "Apply", {
+                flag: 0,
+                data: "",
+                list: JSON.stringify(resetList),
+                text: "证书即将到期，正在自动续期",
+            }, {uuid});
+            const stepRes = await processOne(env, uuid);
+            result.push({uuid, action: "auto_renew", steps: stepRes});
+        } catch (err) {
+            console.error(`[Processing] auto_renew ${uuid} failed:`, err);
+            result.push({uuid, action: "auto_renew", error: extractAcmeError(err)});
+        }
+    }
+
     return result;
 }
 
 // 单订单一键推进 ==================================================================================
-// 按当前 flag 循环推进状态机，直到进入需要外部介入的节点：
-// - flag=2  需要用户配置 DNS（等用户触发验证）
+// 按当前 flag 循环推进状态机，直到进入需要外部介入或自然等待的节点：
+// - flag=1  若未推进（例如 CF 配置错误/无权限）则停止，供用户查看错误信息
+// - flag=2  需要用户手动配置 DNS/HTTP 验证
 // - flag=5  证书签发完成
 // - flag=-1 失败
-// - 或中间某步 flag 未发生变化（避免死循环）
+// - 或本轮处理后 flag 未发生变化（例如等待 DNS 传播或 CA processing）
 export async function processOne(env: Bindings, order_uuid: string) {
     let result: any[] = [];
-    // 自愈检查：订单已创建（data 存在）但 list 中某些域名 auth 缺失，则强制回到 flag=1 重跑 setApply
+    // 自愈检查：订单已创建（data 存在）但 list 中某些域名 auth 缺失，则回到 flag=1 重跑 setApply
     {
         let cur: any = (await saves.selectDB(
             env.DB_CF, "Apply", {uuid: {value: order_uuid}}))[0];
         if (cur && cur['data'] && cur['list']) {
             let cur_flag = Number(cur['flag']);
-            if (cur_flag >= 1 && cur_flag < 4) { // 只对尚未开始验证的中间态做自愈
+            if (cur_flag >= 1 && cur_flag < 4) {
                 try {
                     let list_items: any[] = JSON.parse(cur['list']) || [];
                     let need_repair = list_items.length > 0 && list_items.some((it: any) => {
                         let auth_val = (it && (it['auth'] || it['text'])) || "";
-                        return !auth_val;
+                        return !auth_val && Number(it?.flag) < 4;
                     });
                     if (need_repair && cur_flag !== 1) {
                         await saves.updateDB(env.DB_CF, "Apply", {flag: 1}, {uuid: order_uuid});
@@ -144,24 +250,31 @@ export async function processOne(env: Bindings, order_uuid: string) {
             }
         }
     }
-    for (let i = 0; i < 8; i++) { // 最多推进 8 步，防止极端情况死循环
+    for (let i = 0; i < 8; i++) {
         let order_info: any = (await saves.selectDB(
             env.DB_CF, "Apply", {uuid: {value: order_uuid}}))[0];
         if (!order_info) break;
         let flag = Number(order_info['flag']);
-        if (flag === 2 || flag === 5 || flag < 0) break; // 终止条件
+        if (flag === 2 || flag === 5 || flag < 0) break;
         let order_user: any = (await saves.selectDB(
             env.DB_CF, "Users", {mail: {value: order_info['mail']}}))[0];
+        if (!order_user) {
+            await saves.updateDB(env.DB_CF, "Apply", {
+                flag: -1,
+                text: "处理失败: 找不到订单对应的用户记录",
+            }, {uuid: order_uuid});
+            result.push({texts: "处理失败: 找不到订单对应的用户记录"});
+            break;
+        }
         try {
             if (flag === 0) result.push(await newApply(env, order_user, order_info));
             else if (flag === 1) result.push(await setApply(env, order_user, order_info));
             else if (flag === 3) result.push(await dnsAuthy(env, order_user, order_info));
             else if (flag === 4) result.push(await getCerts(env, order_user, order_info));
-            else break; // 其它未知状态，停止推进
+            else break;
         } catch (e) {
             const msg = extractAcmeError(e);
             console.error("processOne error at flag=" + flag + ":", e);
-            // 将错误信息持久化到订单，供前端展示
             try {
                 await saves.updateDB(env.DB_CF, "Apply",
                     {flag: -1, text: "处理失败: " + msg},
@@ -182,23 +295,23 @@ export async function processOne(env: Bindings, order_uuid: string) {
 
 // 新增证书订单 =====================================================================================
 export async function newApply(env: Bindings, order_user: any, order_info: any) {
-    // 获取申请域名信息 =============================================================================
-    let client_data: any = await getStart(env, order_user, order_info); // 获取域名证书的申请操作接口
-    if (client_data == null) return {"texts": "处理失败，详见日志输出"};
-    let domain_list: any = await getNames(order_info, true) // 获取当前申请域名的详细信息和类型
-    // console.log("domain_list: ", domain_list);
+    let client_data: any = await getStart(env, order_user, order_info);
+    if (client_data == null) {
+        throw new Error("ACME 客户端初始化失败");
+    }
+    let domain_list: any = await getNames(order_info, true);
     try {
         let orders_data: any = JSON.stringify(await client_data.createOrder({identifiers: domain_list}));
-        // 写入订单详细数据 =============================================================================
-        const timestamp = new Date(new Date().setDate(new Date().getDate() + 7)).getTime();
-        await saves.updateDB(env.DB_CF, "Apply", {flag: 1}, {uuid: order_info['uuid']}) // 更改状态码
-        await saves.updateDB(env.DB_CF, "Apply", {next: timestamp}, {uuid: order_info['uuid']})
-        await saves.updateDB(env.DB_CF, "Apply", {text: "订单创建成功"}, {uuid: order_info['uuid']})
-        await saves.updateDB(env.DB_CF, "Apply", {data: orders_data}, {uuid: order_info['uuid']})
+        const timestamp = Date.now() + 7 * 24 * 60 * 60 * 1000;
+        await saves.updateDB(env.DB_CF, "Apply", {
+            flag: 1,
+            next: timestamp,
+            text: "订单创建成功，正在准备验证记录",
+            data: orders_data,
+        }, {uuid: order_info['uuid']});
     } catch (e) {
         const msg = extractAcmeError(e);
         console.error("newApply createOrder failed:", e);
-        // 记录到订单：标记失败 + 写入明确错误原因，便于前端显示
         try {
             await saves.updateDB(env.DB_CF, "Apply",
                 {flag: -1, text: "订单创建失败: " + msg},
@@ -206,90 +319,251 @@ export async function newApply(env: Bindings, order_user: any, order_info: any) 
         } catch (ue) {
             console.error("newApply persist error failed:", ue);
         }
-        // 包装后再抛出，调用方（processOne）可直接使用
         const wrapped: any = new Error(msg);
         wrapped.cause = e;
         throw wrapped;
     }
-    return {"texts": "处理成功"};
-    // ==============================================================================================
+    return {"texts": "订单创建成功"};
 }
 
-// 自动验证代理 =====================================================================================
+// 准备验证挑战 & Cloudflare DNS 自动写入（方案 B） ================================================
 export async function setApply(env: Bindings, order_user: any, order_info: any) {
-    let domain_list: any = order_info['list'];
-    let orders_text: any = JSON.parse(order_info['data'])
-    let client_data: any = await getStart(env, order_user, order_info);
-    let orders_data: any = await client_data.getOrder(orders_text); // 获取授权信息
-    // console.log(domain_list, orders_data);
-    // 执行验证部分 ================================================================================
-    let author_save: Record<string, Record<string, any>> = await getAuthy(client_data, orders_data)
-    let domain_save: any[] = []
-    let domain_flag: number = 2
-    let domain_text: string = ""
-    for (let domain_item of JSON.parse(domain_list)) {
-        if (domain_item['type'] == "dns-auto") {
-            await agent.dnsDel(env, domain_item['auto']); // 删除原来
+    const rawList: any[] = JSON.parse(order_info['list'] || "[]") || [];
+    const orders_text: any = JSON.parse(order_info['data']);
+    const client_data: any = await getStart(env, order_user, order_info);
+    const orders_data: any = await client_data.getOrder(orders_text);
+
+    // 若订单在 CA 侧已经可以直接签发/已签发，直接跳到 flag=4
+    if (orders_data?.status === "ready" || orders_data?.status === "valid" || orders_data?.status === "processing") {
+        const doneList = rawList.map((it: any) => ({...it, flag: 4}));
+        await saves.updateDB(env.DB_CF, "Apply", {
+            list: JSON.stringify(doneList),
+            flag: 4,
+            data: JSON.stringify(orders_data),
+            text: "域名授权已就绪，正在签发证书",
+        }, {uuid: order_info['uuid']});
+        return {"texts": "域名授权已就绪"};
+    }
+
+    const author_save: Record<string, Record<string, any>> = await getAuthy(client_data, orders_data, rawList);
+
+    // 1) 仅清理本订单上一次遗留的 Cloudflare TXT 记录（精准按 cf_record_id 删，不误删同单其他记录）
+    for (const domain_item of rawList) {
+        if (domain_item['cf_zone_id'] && domain_item['cf_record_id']) {
+            await agent.deleteTxtRecord(env, domain_item['cf_zone_id'], domain_item['cf_record_id']);
+            domain_item['cf_record_id'] = "";
         }
     }
-    for (let domain_item of JSON.parse(domain_list)) {
-        let domain_name = domain_item.name;
-        // if (domain_item.wild) domain_name = "*." + domain_name
-        // console.log(domain_name, author_save, author_save[domain_name]);
-        if (author_save[domain_name] == undefined) {
-            // 未拿到挑战：保留原条目但标记未就绪，触发下次自愈重试覆盖写入
+
+    // 2) 若包含 dns-auto 域名，提前读取 Cloudflare 配置并预热 Zone 列表缓存
+    const hasDnsAuto = rawList.some((it: any) => it?.type === "dns-auto");
+    let dcvToken = "";
+    let dcvAgent = "";
+    let dcvZones = "";
+    let zoneListCache: Array<{ id: string; name: string; status: string }> | undefined = undefined;
+
+    if (hasDnsAuto) {
+        const [tok, ag, zn] = await Promise.all([
+            readConf(env as any, "DCV_TOKEN"),
+            readConf(env as any, "DCV_AGENT"),
+            readConf(env as any, "DCV_ZONES"),
+        ]);
+        dcvToken = (tok ?? "").trim();
+        dcvAgent = agent.normalizeDomain(ag ?? "");
+        dcvZones = (zn ?? "").trim();
+
+        if (dcvToken) {
+            const zResp = await agent.cfRequest<any[]>(env, "GET", "/zones?per_page=50");
+            if (zResp.success && Array.isArray(zResp.result)) {
+                zoneListCache = zResp.result.map((z: any) => ({
+                    id: String(z.id || ""),
+                    name: String(z.name || ""),
+                    status: String(z.status || ""),
+                }));
+            }
+        }
+    }
+
+    const domain_save: any[] = [];
+    const error_msgs: string[] = [];
+
+    for (const domain_item of rawList) {
+        const domain_name: string = String(domain_item.name || "");
+        const authEntry = author_save[domain_name];
+
+        if (!authEntry) {
             domain_item['auth'] = domain_item['auth'] || "";
             domain_item.flag = 1;
-            domain_flag = 1;
-            domain_text += domain_item.name + ": 未获取到验证挑战，稍后重试；";
+            error_msgs.push(`${domain_name}: 未获取到验证挑战，请稍后重试`);
             domain_save.push(domain_item);
             continue;
         }
-        // console.log(author_save);
-        domain_item['auth'] = author_save[domain_name]['text'];
-        // 对于http-01验证（web-self），额外保存token用于前端展示验证路径
-        if (author_save[domain_name]['data']?.type === 'http-01') {
-            domain_item['token'] = author_save[domain_name]['data']['token'];
+
+        domain_item['auth'] = authEntry['text'];
+        if (authEntry['data']?.type === 'http-01') {
+            domain_item['token'] = authEntry['data']['token'];
         }
-        domain_item.flag = 2
-        if (domain_item['type'] == "dns-auto") {
-            let domain_auto = await hmacSHA2(domain_name.replaceAll("*.", ""), order_user['mail'])
-            const dcvAgent = (await readConf(env as any, "DCV_AGENT")) ?? ""
-            domain_item['auto'] = domain_auto.substring(0, 16) + "." + dcvAgent
-            // console.log(domain_item['auto'])
-            try { // 设置域名内容 ====================================================
-                let data: Record<string, any> = await agent.dnsAdd(
-                    env, domain_item, domain_name);
-                if (!data['success']) {
-                    domain_item.flag = 1
-                    domain_flag = 1
-                    domain_text += domain_item.name +
-                        ": 无法设置DNS记录: " + data['errors'][0]['message'].toString()
-                }
-            } catch (error) {
-                console.error('Error:', error);
+
+        // 若 CA 侧已缓存该域名的有效授权，跳过 DNS 写入直接进入签发
+        if (authEntry['auth']?.status === 'valid' || authEntry['data']?.status === 'valid') {
+            domain_item.flag = 4;
+            domain_item.text = "域名已通过验证";
+            domain_save.push(domain_item);
+            continue;
+        }
+
+        if (domain_item['type'] !== "dns-auto") {
+            domain_item.flag = 2;
+            domain_save.push(domain_item);
+            continue;
+        }
+
+        // ---------- dns-auto 自动验证模式 ----------
+        if (!dcvToken) {
+            domain_item.flag = 1;
+            const err = "未配置 Cloudflare API Token (DCV_TOKEN)，请在「系统管理」或环境变量中配置";
+            domain_item.text = err;
+            error_msgs.push(`${domain_name}: ${err}`);
+            domain_save.push(domain_item);
+            continue;
+        }
+
+        // 优先方案 B：尝试在 Cloudflare 账号下自动匹配业务域名的 Zone，直接写入 _acme-challenge TXT 记录
+        const {zone: directZone, error: directZoneErr} = await agent.resolveZoneForDomain(
+            env,
+            domain_name,
+            {
+                zoneListCache,
+                // 若未配置 DCV_AGENT，则允许在 Token 缺少 Zone:Read 权限时回退使用 DCV_ZONES
+                allowFallbackZoneId: !dcvAgent,
             }
+        );
+
+        if (directZone) {
+            const cleanDomain = agent.normalizeDomain(domain_name);
+            const recordName = `_acme-challenge.${cleanDomain}`;
+            const createRes = await agent.createTxtRecord(
+                env,
+                directZone.zoneId,
+                recordName,
+                domain_item['auth'],
+                `CertHub-ACME#${Date.now()}@${domain_name}`
+            );
+
+            if (createRes.success) {
+                domain_item['mode'] = "cf-direct";
+                domain_item['cf_zone_id'] = createRes.zoneId;
+                domain_item['cf_record_id'] = createRes.recordId || "";
+                domain_item['cf_record_name'] = createRes.recordName;
+                domain_item['auto'] = createRes.recordName;
+                domain_item['text'] = `已自动添加 Cloudflare TXT 记录 (${createRes.recordName})`;
+                // 直接标记为 flag=3，交由下一步自动验证，无需人工介入
+                domain_item.flag = 3;
+            } else {
+                domain_item.flag = 1;
+                const err = `自动写入 Cloudflare TXT 记录失败: ${createRes.error || "未知错误"}`;
+                domain_item.text = err;
+                error_msgs.push(`${domain_name}: ${err}`);
+            }
+            domain_save.push(domain_item);
+            continue;
         }
-        // console.log(domain_item);
+
+        // 兼容回退：如果业务域名不在当前 Cloudflare 账号下，但管理员配置了 DCV_AGENT，走 CNAME 委托模式
+        if (dcvAgent) {
+            const cleanDomain = agent.normalizeDomain(domain_name);
+            const domain_auto_hash = await hmacSHA2(cleanDomain, order_user['mail']);
+            const cnameTarget = `${domain_auto_hash.substring(0, 16)}.${dcvAgent}`;
+            domain_item['auto'] = cnameTarget;
+            domain_item['mode'] = "dcv-cname";
+
+            let agentZoneId = dcvZones;
+            if (!agentZoneId) {
+                const {zone: agZone} = await agent.resolveZoneForDomain(env, dcvAgent, {zoneListCache});
+                if (agZone) agentZoneId = agZone.zoneId;
+            }
+
+            if (!agentZoneId) {
+                domain_item.flag = 1;
+                const err = `未找到 DCV_AGENT (${dcvAgent}) 对应的 Cloudflare Zone ID，请配置 DCV_ZONES`;
+                domain_item.text = err;
+                error_msgs.push(`${domain_name}: ${err}`);
+                domain_save.push(domain_item);
+                continue;
+            }
+
+            const createRes = await agent.createTxtRecord(
+                env,
+                agentZoneId,
+                cnameTarget,
+                domain_item['auth'],
+                `DCV-Agent#${Date.now()}@${domain_name}`
+            );
+            if (createRes.success) {
+                domain_item['cf_zone_id'] = createRes.zoneId;
+                domain_item['cf_record_id'] = createRes.recordId || "";
+                domain_item['cf_record_name'] = createRes.recordName;
+                // 若用户之前已配置好 CNAME 委托记录，直接进入 flag=3 自动验证（实现续期免手工）
+                const cnameAlreadySet = await checkCnameDelegation(cleanDomain, cnameTarget);
+                domain_item.flag = cnameAlreadySet ? 3 : 2;
+                domain_item.text = cnameAlreadySet
+                    ? `已更新 DCV 代理 TXT 并检测到 CNAME 生效`
+                    : `已写入 DCV 代理 TXT，请添加 CNAME 指向 ${cnameTarget}`;
+            } else {
+                domain_item.flag = 1;
+                const err = `无法设置 DCV 代理 TXT 记录: ${createRes.error || "未知错误"}`;
+                domain_item.text = err;
+                error_msgs.push(`${domain_name}: ${err}`);
+            }
+            domain_save.push(domain_item);
+            continue;
+        }
+
+        // 既不在当前 Cloudflare 账号中，也没有配置 DCV_AGENT
+        domain_item.flag = 1;
+        const err = directZoneErr ||
+            `未在 Cloudflare 账号中找到 ${domain_name} 对应的 Zone，请确认域名已托管在 Cloudflare 且 Token 具备 Zone:Read + DNS:Edit 权限`;
+        domain_item.text = err;
+        error_msgs.push(`${domain_name}: ${err}`);
         domain_save.push(domain_item);
     }
-    if (domain_text.length == 0) domain_text = "域名处理成功"
-    await saves.updateDB(env.DB_CF, "Apply", {list: JSON.stringify(domain_save)}, {uuid: order_info['uuid']})
-    await saves.updateDB(env.DB_CF, "Apply", {flag: domain_flag}, {uuid: order_info['uuid']})
-    await saves.updateDB(env.DB_CF, "Apply", {text: domain_text}, {uuid: order_info['uuid']})
-    // console.log(domain_save);
-    return {"texts": domain_text};
+
+    // 汇总订单状态：
+    // - 有任意条目 flag===1（写入失败/缺配置）→ 保持 1 并写出清晰报错
+    // - 全部 >= 4 → 直接 4 签发
+    // - 全部 >= 3 → 直接 3 自动验证（processOne 紧接着自动执行 dnsAuthy → getCerts！）
+    // - 其余 → 2 等待用户手工配置 DNS/HTTP
+    let order_flag = 2;
+    let order_text = "";
+    if (error_msgs.length > 0 || domain_save.some((it) => Number(it.flag) === 1)) {
+        order_flag = 1;
+        order_text = error_msgs.join("；") || "DNS 记录准备失败";
+    } else if (domain_save.length > 0 && domain_save.every((it) => Number(it.flag) >= 4)) {
+        order_flag = 4;
+        order_text = "域名验证已通过，准备签发证书";
+    } else if (domain_save.length > 0 && domain_save.every((it) => Number(it.flag) >= 3)) {
+        order_flag = 3;
+        order_text = "Cloudflare DNS 验证记录已自动写入，正在自动验证域名";
+    } else {
+        order_flag = 2;
+        order_text = "验证记录已生成，请按提示完成 DNS/文件配置后点击验证";
+    }
+
+    await saves.updateDB(env.DB_CF, "Apply", {
+        list: JSON.stringify(domain_save),
+        flag: order_flag,
+        text: order_text,
+    }, {uuid: order_info['uuid']});
+
+    return {"texts": order_text, "flag": order_flag};
 }
 
 // 修改验证状态 =====================================================================================
 export async function opDomain(env: Bindings, order_user: any, order_info: any, sets_list: string[]) {
     let domain_list: any = order_info['list'];
-    // 执行操作部分 =================================================================================
-    let domain_save: any[] = []
-    let domain_flag: number = 3
-    for (let domain_item of JSON.parse(domain_list)) {
-        // console.log(domain_item, sets_list);
-        // console.log(sets_list.some(item => item.toLowerCase() === domain_item.name.toLowerCase()));
+    let domain_save: any[] = [];
+    let domain_flag: number = 3;
+    for (let domain_item of JSON.parse(domain_list || "[]")) {
         if (domain_item.flag >= 4) {
             domain_save.push(domain_item);
             continue;
@@ -297,7 +571,9 @@ export async function opDomain(env: Bindings, order_user: any, order_info: any, 
         if (sets_list.some(item => item.toLowerCase() === domain_item.name.toLowerCase()
             || item.toLowerCase() === "all")) {
             domain_item.flag = 3;
-        } else domain_flag = 2;
+        } else {
+            domain_flag = 2;
+        }
         if (sets_list.length == 0 && domain_item.flag == 3) {
             await dnsAuthy(env, order_user, order_info);
             break;
@@ -305,143 +581,323 @@ export async function opDomain(env: Bindings, order_user: any, order_info: any, 
         domain_save.push(domain_item);
     }
     if (sets_list.length !== 0) {
-        await saves.updateDB(env.DB_CF, "Apply", {list: JSON.stringify(domain_save)}, {uuid: order_info['uuid']})
-        await saves.updateDB(env.DB_CF, "Apply", {text: "订单域名验证状态修改成功"}, {uuid: order_info['uuid']})
-        await saves.updateDB(env.DB_CF, "Apply", {flag: domain_flag}, {uuid: order_info['uuid']})
+        await saves.updateDB(env.DB_CF, "Apply", {
+            list: JSON.stringify(domain_save),
+            text: "订单域名验证状态修改成功",
+            flag: domain_flag,
+        }, {uuid: order_info['uuid']});
     }
     return {"texts": "处理成功"};
 }
 
 // 执行域名验证 ====================================================================================
 export async function dnsAuthy(env: Bindings, order_user: any, order_info: any) {
-    let domain_list: any = order_info['list'];
-    let orders_text: any = JSON.parse(order_info['data'])
-    let client_data: any = await getStart(env, order_user, order_info);
-    let orders_data: any = await client_data.getOrder(orders_text); // 获取授权信息
-    let author_save: Record<string, Record<string, any>> = await getAuthy(client_data, orders_data)
-    // 验证所有域名 ================================================================================
-    let domain_save: any[] = [] // 需要最后保存的域名详细验证数据
-    let status_flag: number = 4;
-    let domain_fail: string[] = [];
-    for (let domain_item of JSON.parse(domain_list)) { // 验证DNS
-        // web-self（http-01验证）不需要DNS检查，直接提交验证
-        let author_flag: boolean = domain_item.type === "web-self"
-            ? (author_save[domain_item.name] != undefined)
-            : await dnsCheck(author_save, domain_item)
-        if (status_flag == -1) {
-            domain_save.push(domain_item);
-            continue
-        }
-        console.log(domain_item.name, author_flag);
-        if (!author_flag) { // 本地验证失败 ========================================================
-            domain_item.flag = 2;
-            status_flag = 2
-        } else { // 本地验证成功 =====================================================================
-            let author_data: Record<string, any> = author_save[domain_item.name]
-            if (author_data.data['status'] == "invalid") { // 已有验证失败
-                domain_item.flag = -1;
-                status_flag = -1;
+    const rawList: any[] = JSON.parse(order_info['list'] || "[]") || [];
+    const orders_text: any = JSON.parse(order_info['data']);
+    const client_data: any = await getStart(env, order_user, order_info);
+    let orders_data: any = await client_data.getOrder(orders_text);
+
+    if (orders_data?.status === "ready" || orders_data?.status === "valid" || orders_data?.status === "processing") {
+        const doneList = rawList.map((it: any) => ({...it, flag: 4}));
+        await saves.updateDB(env.DB_CF, "Apply", {
+            data: JSON.stringify(orders_data),
+            list: JSON.stringify(doneList),
+            flag: 4,
+            text: "域名验证通过，正在签发证书",
+        }, {uuid: order_info['uuid']});
+        return {"texts": "域名验证通过"};
+    }
+
+    const author_save: Record<string, Record<string, any>> = await getAuthy(client_data, orders_data, rawList);
+
+    // 针对 cf-direct 刚写入的 TXT 记录做短轮询等待生效（最多 6 次、每次间隔 2 秒，总计约 10 秒）
+    const hasAutoDirect = rawList.some((it: any) => it?.type === "dns-auto" && it?.mode === "cf-direct");
+    const maxAttempts = hasAutoDirect ? 6 : 2;
+    const readyMap = new Map<string, boolean>();
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        let allReady = true;
+        for (const domain_item of rawList) {
+            const name = String(domain_item.name || "");
+            if (readyMap.get(name) === true) continue;
+
+            const author_data = author_save[name];
+            if (!author_data) {
+                readyMap.set(name, false);
+                allReady = false;
+                continue;
             }
-            if (author_data.data['status'] == 'pending') {
-                try {
-                    let upload_flag: boolean = await client_data.verifyChallenge(author_data.auth, author_data.data);
-                    console.log('Domain Server Verify Status:', upload_flag);
-                    let submit_flag = await client_data.completeChallenge(author_data.data);
-                    console.log('Domain Remote Upload Status:', submit_flag['status']);
-                    let result_flag = await client_data.waitForValidStatus(author_data.data);
-                    console.log('Domain Remote Verify Status:', result_flag['status']);
-                    if (result_flag.status == "valid") {
-                        domain_item.flag = 4;
-                    }
-                } catch (error) {
-                    console.log('Domain Remote Verify Errors:', error);
+            if (author_data.auth?.status === "valid" || author_data.data?.status === "valid") {
+                readyMap.set(name, true);
+                continue;
+            }
+            if (domain_item.type === "web-self") {
+                // HTTP-01 直接交给 ACME 服务端验证
+                readyMap.set(name, true);
+                continue;
+            }
+            const ok = await dnsCheck(author_save, domain_item);
+            readyMap.set(name, ok);
+            if (!ok) allReady = false;
+        }
+        if (allReady) break;
+        if (attempt < maxAttempts) {
+            console.log(`[dnsAuthy] DNS not propagated yet (attempt ${attempt}/${maxAttempts}), waiting 2s...`);
+            await sleep(2000);
+        }
+    }
+
+    const domain_save: any[] = [];
+    let status_flag: number = 4;
+    const domain_fail: string[] = [];
+    const pending_auto: string[] = [];
+    const pending_manual: string[] = [];
+
+    for (const domain_item of rawList) {
+        const name = String(domain_item.name || "");
+        if (status_flag === -1) {
+            domain_save.push(domain_item);
+            continue;
+        }
+
+        const isReady = readyMap.get(name) === true;
+        console.log("[dnsAuthy] check", name, "ready=", isReady, "mode=", domain_item.mode || domain_item.type);
+
+        if (!isReady) {
+            if (domain_item.type === "dns-auto" && domain_item.mode === "cf-direct") {
+                // Cloudflare TXT 已自动写入，仅需等待 DNS 传播，保持 flag=3 供 Cron / 下次推进自动重试
+                domain_item.flag = 3;
+                domain_item.text = "Cloudflare TXT 记录已写入，等待全球 DNS 生效";
+                pending_auto.push(name);
+                if (status_flag > 3) status_flag = 3;
+            } else {
+                domain_item.flag = 2;
+                domain_item.text = "未检测到有效的 DNS 验证记录，请确认已生效";
+                pending_manual.push(name);
+                if (status_flag > 2) status_flag = 2;
+            }
+            domain_save.push(domain_item);
+            continue;
+        }
+
+        const author_data: Record<string, any> = author_save[name];
+        const chStatus = author_data?.data?.status;
+        const azStatus = author_data?.auth?.status;
+
+        if (azStatus === "valid" || chStatus === "valid") {
+            domain_item.flag = 4;
+            domain_item.text = "验证通过";
+            domain_save.push(domain_item);
+            continue;
+        }
+
+        if (azStatus === "invalid" || chStatus === "invalid") {
+            const errDetail = author_data?.data?.error?.detail || "CA 验证状态已失效";
+            domain_item.flag = -1;
+            domain_item.text = errDetail;
+            domain_fail.push(`${name}: ${errDetail}`);
+            status_flag = -1;
+            domain_save.push(domain_item);
+            continue;
+        }
+
+        if (chStatus === "pending" || chStatus === "processing") {
+            try {
+                // 注意：此处不再调用 acme-client 的 client_data.verifyChallenge()，
+                // 避免在 Cloudflare Workers 环境下触发未打补丁的 axios (HTTP-01) 或本地 DNS 缓存误报。
+                // 上方 DoH dnsCheck 已确认记录生效，直接通知 ACME CA 验证并等待结果。
+                if (chStatus === "pending") {
+                    const submit_flag = await client_data.completeChallenge(author_data.data);
+                    console.log("[dnsAuthy] completeChallenge:", name, submit_flag?.status);
+                }
+                const result_flag = await client_data.waitForValidStatus(author_data.data);
+                console.log("[dnsAuthy] waitForValidStatus:", name, result_flag?.status);
+                if (result_flag?.status === "valid") {
+                    domain_item.flag = 4;
+                    domain_item.text = "验证通过";
+                } else {
+                    const errDetail = result_flag?.error?.detail || `验证未通过 (status=${result_flag?.status})`;
                     domain_item.flag = -1;
+                    domain_item.text = errDetail;
+                    domain_fail.push(`${name}: ${errDetail}`);
                     status_flag = -1;
                 }
-            }
-            if (author_data.data['status'] == 'valid') {
-                domain_item.flag = 4;
+            } catch (error) {
+                const errMsg = extractAcmeError(error);
+                console.error("[dnsAuthy] remote verify error:", name, error);
+                domain_item.flag = -1;
+                domain_item.text = errMsg;
+                domain_fail.push(`${name}: ${errMsg}`);
+                status_flag = -1;
             }
         }
         domain_save.push(domain_item);
     }
+
     orders_data = await client_data.getOrder(orders_text);
-    // console.log(orders_data);
-    await saves.updateDB(env.DB_CF, "Apply", {data: JSON.stringify(orders_data)}, {uuid: order_info['uuid']})
-    await saves.updateDB(env.DB_CF, "Apply", {list: JSON.stringify(domain_save)}, {uuid: order_info['uuid']})
-    await saves.updateDB(env.DB_CF, "Apply", {flag: status_flag}, {uuid: order_info['uuid']})
-    if (status_flag == -1) await saves.updateDB(env.DB_CF, "Apply", {
-        text: "域名验证失败:" + JSON.stringify(domain_fail)
-    }, {uuid: order_info['uuid']})
-    else await saves.updateDB(env.DB_CF, "Apply", {text: "域名验证通过"}, {uuid: order_info['uuid']})
-    return {"texts": "处理成功"};
+
+    let status_text = "域名验证通过，正在签发证书";
+    if (status_flag === -1) {
+        status_text = "域名验证失败: " + (domain_fail.join("；") || "未知原因");
+    } else if (status_flag === 3) {
+        status_text = `Cloudflare TXT 记录已写入 (${pending_auto.join(", ")})，正等待 DNS 传播生效，后台将在 1 分钟内自动重试（也可稍后点击「立即处理」）`;
+    } else if (status_flag === 2) {
+        status_text = `未检测到有效的 DNS 验证记录 (${pending_manual.join(", ")})，请确认解析记录已添加并生效后重试`;
+    }
+
+    await saves.updateDB(env.DB_CF, "Apply", {
+        data: JSON.stringify(orders_data),
+        list: JSON.stringify(domain_save),
+        flag: status_flag,
+        text: status_text,
+    }, {uuid: order_info['uuid']});
+
+    // 若已彻底失败，清理临时 TXT 记录
+    if (status_flag === -1) {
+        await cleanupOrderDnsRecords(env, {uuid: order_info['uuid'], list: JSON.stringify(domain_save)});
+    }
+
+    return {"texts": status_text, "flag": status_flag};
 }
 
 // 完成证书申请 #######################################################################################################
 export async function getCerts(env: Bindings, order_user: any, order_info: any) {
-    let orders_text: any = JSON.parse(order_info['data'])
-    let client_data: any = await getStart(env, order_user, order_info);
-    let orders_data: any = await client_data.getOrder(orders_text); // 获取授权信息
-    // console.log(orders_data);
-    console.log('Orders Remote Verify Status:', orders_data.status);
-    if (orders_data.status == "invalid") {
-        await saves.updateDB(env.DB_CF, "Apply", {flag: -1}, {uuid: order_info['uuid']})
-        await saves.updateDB(env.DB_CF, "Apply", {text: "证书签发失败"}, {uuid: order_info['uuid']})
-        return {"texts": "验证状态无效"};
+    const orders_text: any = JSON.parse(order_info['data']);
+    const client_data: any = await getStart(env, order_user, order_info);
+    let orders_data: any = await client_data.getOrder(orders_text);
+
+    console.log('[getCerts] order status:', orders_data?.status);
+
+    if (orders_data.status === "invalid") {
+        const errDetail = orders_data?.error?.detail || "证书签发失败（CA 订单状态 invalid）";
+        await saves.updateDB(env.DB_CF, "Apply", {
+            flag: -1,
+            data: JSON.stringify(orders_data),
+            text: errDetail,
+        }, {uuid: order_info['uuid']});
+        await cleanupOrderDnsRecords(env, order_info);
+        return {"texts": errDetail};
     }
+
     if (orders_data.status === 'ready') {
-        let domainsListCSR: any = await getNames(order_info, false);
-        let privateKeyText = null // 私钥创建过程 ===================================================================
-        if (order_info['type'] == "rsa2048") privateKeyText = await acme.crypto.createPrivateRsaKey(2048);
-        if (order_info['type'] == "eccp256") privateKeyText = await acme.crypto.createPrivateEcdsaKey('P-256');
-        if (order_info['type'] == "eccp384") privateKeyText = await acme.crypto.createPrivateEcdsaKey('P-384');
-        let [privateKeyBuff, certificateCSR] = await acme.crypto.createCsr({ // 创建证书请求 ==============================
-            altNames: domainsListCSR, commonName: domainsListCSR[0], country: order_info['C'], state: order_info['S'],
-            locality: order_info['ST'], organization: order_info['O'], organizationUnit: order_info['OU']
-        }, privateKeyText || "");
-        await saves.updateDB(env.DB_CF, "Apply", {keys: privateKeyBuff.toString()}, {uuid: order_info['uuid']})
-        const finish_text: any = await client_data.finalizeOrder(orders_data, certificateCSR);// 最终确认订单
-        console.log('Orders Remote Finish Status:', finish_text);
-        await saves.updateDB(env.DB_CF, "Apply", {text: "证书签发请求提交成功"}, {uuid: order_info['uuid']})
+        const domainsListCSR: string[] = await getNames(order_info, false);
+        // 复用已有私钥或重新生成（默认兜底 eccp256，防止 privateKeyText 为空）
+        let privateKeyInput: any = order_info['keys'] && String(order_info['keys']).includes("PRIVATE KEY")
+            ? order_info['keys']
+            : null;
+
+        if (!privateKeyInput) {
+            if (order_info['type'] === "rsa2048") {
+                privateKeyInput = await acme.crypto.createPrivateRsaKey(2048);
+            } else if (order_info['type'] === "eccp384") {
+                privateKeyInput = await acme.crypto.createPrivateEcdsaKey('P-384');
+            } else {
+                privateKeyInput = await acme.crypto.createPrivateEcdsaKey('P-256');
+            }
+        }
+
+        // 从 order_info.main 正确读取可选主体信息（仅传入非空项）
+        let subjectObj: Record<string, any> = {};
+        try {
+            subjectObj = JSON.parse(order_info['main'] || "{}") || {};
+        } catch { /* ignore */ }
+
+        const csrOpts: Record<string, any> = {
+            altNames: domainsListCSR,
+            commonName: domainsListCSR[0],
+        };
+        if (subjectObj.C) csrOpts.country = subjectObj.C;
+        if (subjectObj.S) csrOpts.state = subjectObj.S;
+        if (subjectObj.ST) csrOpts.locality = subjectObj.ST;
+        if (subjectObj.O) csrOpts.organization = subjectObj.O;
+        if (subjectObj.OU) csrOpts.organizationUnit = subjectObj.OU;
+
+        const [privateKeyBuff, certificateCSR] = await acme.crypto.createCsr(csrOpts, privateKeyInput);
+        await saves.updateDB(env.DB_CF, "Apply", {
+            keys: privateKeyBuff.toString(),
+        }, {uuid: order_info['uuid']});
+
+        orders_data = await client_data.finalizeOrder(orders_data, certificateCSR);
+        console.log('[getCerts] finalizeOrder status:', orders_data?.status);
+        await saves.updateDB(env.DB_CF, "Apply", {
+            data: JSON.stringify(orders_data),
+            text: "证书签发请求提交成功，等待 CA 出证",
+        }, {uuid: order_info['uuid']});
     }
+
+    // 若处于 processing，短轮询等待 CA 出证（通常 1~4 秒即可完成，无需卡死等人工再点）
+    if (orders_data.status === 'processing' || orders_data.status === 'ready') {
+        for (let i = 0; i < 6; i++) {
+            await sleep(2000);
+            orders_data = await client_data.getOrder(orders_data);
+            console.log(`[getCerts] poll ${i + 1}/6 status:`, orders_data?.status);
+            if (orders_data.status === 'valid' || orders_data.status === 'invalid') break;
+        }
+        await saves.updateDB(env.DB_CF, "Apply", {
+            data: JSON.stringify(orders_data),
+        }, {uuid: order_info['uuid']});
+    }
+
+    if (orders_data.status === 'invalid') {
+        const errDetail = orders_data?.error?.detail || "证书签发失败（CA 拒绝签发）";
+        await saves.updateDB(env.DB_CF, "Apply", {
+            flag: -1,
+            text: errDetail,
+        }, {uuid: order_info['uuid']});
+        await cleanupOrderDnsRecords(env, order_info);
+        return {"texts": errDetail};
+    }
+
     if (orders_data.status === 'processing') {
-        console.log('Orders Remote Finish Status:', "Certificate Processing");
-        await saves.updateDB(env.DB_CF, "Apply", {text: "证书正在等待完成签发"}, {uuid: order_info['uuid']})
+        console.log('[getCerts] still processing, will retry on next cron/click');
+        await saves.updateDB(env.DB_CF, "Apply", {
+            text: "证书正在等待 CA 完成签发，后台将在 1 分钟内自动获取",
+        }, {uuid: order_info['uuid']});
+        return {"texts": "证书正在等待完成签发"};
     }
+
     if (orders_data.status === 'valid') {
-        const certificate: any = await client_data.getCertificate(orders_data);// 获取证书
-        // console.log('Orders Remote Issues Status:', certificate);
-        await saves.updateDB(env.DB_CF, "Apply", {cert: certificate}, {uuid: order_info['uuid']})
-        await saves.updateDB(env.DB_CF, "Apply", {flag: 5}, {uuid: order_info['uuid']})
-        const timestamp = new Date(new Date().setDate(new Date().getDate() + 90)).getTime();
-        await saves.updateDB(env.DB_CF, "Apply", {next: timestamp}, {uuid: order_info['uuid']})
-        await saves.updateDB(env.DB_CF, "Apply", {text: "恭喜！证书已成功签发"}, {uuid: order_info['uuid']})
-        // await saves.updateDB(env.DB, "Apply", {data: ""}, {uuid: order_info['uuid']})
+        const certificate: string = await client_data.getCertificate(orders_data);
+        // 默认 +90 天；尝试从证书中读取真实过期时间
+        let expireTs = Date.now() + 90 * 24 * 60 * 60 * 1000;
+        try {
+            const certInfo: any = acme.crypto.readCertificateInfo(certificate);
+            if (certInfo?.notAfter) {
+                const parsed = new Date(certInfo.notAfter).getTime();
+                if (Number.isFinite(parsed) && parsed > Date.now()) {
+                    expireTs = parsed;
+                }
+            }
+        } catch { /* ignore, fallback 90d */ }
+
+        await saves.updateDB(env.DB_CF, "Apply", {
+            cert: certificate,
+            flag: 5,
+            next: expireTs,
+            data: JSON.stringify(orders_data),
+            text: "恭喜！证书已成功签发",
+        }, {uuid: order_info['uuid']});
+
+        // 签发完成后自动清理临时 Cloudflare TXT 记录
+        await cleanupOrderDnsRecords(env, order_info);
+        return {"texts": "恭喜！证书已成功签发"};
     }
-    return {"texts": "处理成功"};
+
+    return {"texts": `当前订单状态: ${orders_data?.status || "unknown"}`};
 }
 
 // 吊销证书 ########################################################################################
-// RFC 5280 吊销原因码（Let's Encrypt 目前常用支持：0/1/3/4/5）
-// 参考：https://datatracker.ietf.org/doc/html/rfc5280#section-5.3.1
-//  0 unspecified            未指定（默认）
-//  1 keyCompromise          密钥已泄露
-//  3 affiliationChanged     归属关系变更
-//  4 superseded             已被新证书替代
-//  5 cessationOfOperation   停止运营
 export const REVOKE_REASONS = new Set<number>([0, 1, 2, 3, 4, 5, 6, 8, 9, 10]);
 
 export async function revokeCert(env: Bindings, order_info: any, reason: number = 0) {
-    // 基本校验：必须存在证书原文 =====================================================================
     const cert_pem: string = order_info?.cert || "";
     if (!cert_pem || !/BEGIN CERTIFICATE/.test(cert_pem)) {
         return {"flags": 5, "texts": "当前订单未签发证书，无需吊销"};
     }
-    // 读取申请者信息用于获取 ACME 账户上下文 =========================================================
     let order_user: any = (await saves.selectDB(
         env.DB_CF, "Users", {mail: {value: order_info['mail']}}))[0];
     if (!order_user) return {"flags": 5, "texts": "找不到订单对应的用户信息"};
-    // 组装 ACME Client ============================================================================
+
     let client_data: any;
     try {
         client_data = await getStart(env, order_user, order_info);
@@ -450,24 +906,23 @@ export async function revokeCert(env: Bindings, order_info: any, reason: number 
         return {"flags": 5, "texts": "ACME 账户初始化失败: " + msg};
     }
     if (client_data == null) return {"flags": 5, "texts": "ACME 账户初始化失败"};
-    // 规整 reason 参数 =============================================================================
+
     let reason_code = Number(reason);
     if (!Number.isFinite(reason_code) || !REVOKE_REASONS.has(reason_code)) reason_code = 0;
-    // 调用 ACME 吊销接口 ===========================================================================
+
     try {
         await client_data.revokeCertificate(cert_pem, {reason: reason_code});
     } catch (e: any) {
         const msg = extractAcmeError(e);
         console.error("revokeCert acme error:", e);
-        // 记录失败原因，但不修改订单状态，允许用户重新尝试
         try {
             await saves.updateDB(env.DB_CF, "Apply",
                 {text: "证书吊销失败: " + msg},
                 {uuid: order_info['uuid']});
-        } catch {/* ignore */}
+        } catch { /* ignore */ }
         return {"flags": 5, "texts": "证书吊销失败: " + msg};
     }
-    // 吊销成功：更新订单状态为已失效（-1），并清空 cert/keys，便于用户重新申请 =========================
+
     const timestamp = Date.now();
     await saves.updateDB(env.DB_CF, "Apply",
         {flag: -1, text: "证书已吊销 (reason=" + reason_code + ")", next: timestamp},
@@ -477,19 +932,16 @@ export async function revokeCert(env: Bindings, order_info: any, reason: number 
 
 // 获取域名信息 ####################################################################################
 async function getNames(order_info: any, full: boolean = false) {
-    // 处理域名信息 ================================================================================
-    let domain_save: string[] | Record<string, any> = [];
+    let domain_save: any[] = [];
     let domain_data = JSON.parse(order_info['list']);
     for (const uid in domain_data) {
         const domain_now = domain_data[uid];
-        // console.log("domain_now: ", domain_now);
-        const author_now = domain_now['type'].split("-")[0]
-        // 判断是否为IP证书
         const isIP = !!domain_now['isIP'];
         if (full) {
+            // ACME RFC 8555 identifier type 仅支持 'dns' 或 'ip'（修复 web-self 被错拼成 'web' 的 bug）
             domain_save.push({
-                type: isIP ? 'ip' : author_now,
-                value: domain_now['name']
+                type: isIP ? 'ip' : 'dns',
+                value: domain_now['name'],
             });
         } else {
             domain_save.push(domain_now['name']);
@@ -500,8 +952,19 @@ async function getNames(order_info: any, full: boolean = false) {
 
 // 获取操作接口 ####################################################################################
 async function getStart(env: Bindings, order_user: any, order_info: any) {
-    let acme_url = acme_url_map[order_info['sign']];
-    // 从 Confs 优先读取三家 CA 的账户凭据（回退到 env / 默认值）
+    const sign = String(order_info['sign'] || "lets-encrypt");
+    let acme_url = acme_url_map[sign];
+    if (!acme_url) {
+        throw new Error(`不支持的证书厂商: ${sign}`);
+    }
+
+    // 支持自定义 Let's Encrypt 目录 / 反代 URL（解决部分 Workers 节点直连 LE 报 525 的问题）
+    if (sign === "lets-encrypt") {
+        const customLeDir = ((await readConf(env as any, "LE_DIRECTORY")) ?? "").trim();
+        if (customLeDir) acme_url = customLeDir;
+    }
+
+    // 从 Confs / env 读取三家 EAB CA 的账户凭据
     const [GTS_KeyTS, GTS_keyID, GTS_keyMC,
         SSL_KeyTS, SSL_keyID, SSL_keyMC,
         ZRO_KeyTS, ZRO_keyID, ZRO_keyMC] = await Promise.all([
@@ -515,29 +978,59 @@ async function getStart(env: Bindings, order_user: any, order_info: any) {
         readConf(env as any, "ZRO_keyID"),
         readConf(env as any, "ZRO_keyMC"),
     ]);
-    const acme_key_map: Record<string, any> = {
-        "lets-encrypt": order_user['keys'],
-        "google-trust": GTS_KeyTS,
-        "bypass-trust": order_user['keys'],
-        "zeroca-trust": ZRO_KeyTS,
-        "sslcom-trust": SSL_KeyTS,
+
+    // 确保普通用户自身具备 ACME 账户私钥（老用户或缺失时自动补全）
+    let userKey = String(order_user?.['keys'] || "").trim();
+    if ((sign === "lets-encrypt" || sign === "bypass-trust") && !userKey) {
+        const {privateKey} = generateKeyPairSync("ec", {namedCurve: "prime256v1"});
+        userKey = privateKey.export({type: "pkcs8", format: "pem"}) as string;
+        order_user['keys'] = userKey;
+        if (order_user?.['mail']) {
+            await saves.updateDB(env.DB_CF, "Users", {keys: userKey}, {mail: order_user['mail']});
+        }
     }
+
+    const acme_key_map: Record<string, string> = {
+        "lets-encrypt": userKey,
+        "google-trust": (GTS_KeyTS ?? "").trim(),
+        "bypass-trust": userKey,
+        "zeroca-trust": (ZRO_KeyTS ?? "").trim(),
+        "sslcom-trust": (SSL_KeyTS ?? "").trim(),
+    };
     const acme_eab_map: Record<string, any> = {
         "lets-encrypt": undefined,
-        "google-trust": {kid: GTS_keyID, hmacKey: GTS_keyMC,},
+        "google-trust": {kid: (GTS_keyID ?? "").trim(), hmacKey: (GTS_keyMC ?? "").trim()},
         "bypass-trust": undefined,
-        "zeroca-trust": {kid: ZRO_keyID, hmacKey: ZRO_keyMC,},
-        "sslcom-trust": {kid: SSL_keyID, hmacKey: SSL_keyMC,}
+        "zeroca-trust": {kid: (ZRO_keyID ?? "").trim(), hmacKey: (ZRO_keyMC ?? "").trim()},
+        "sslcom-trust": {kid: (SSL_keyID ?? "").trim(), hmacKey: (SSL_keyMC ?? "").trim()},
+    };
+
+    // 校验 EAB 厂商凭据是否已配置，避免传空串给 acme-client 抛出晦涩的底层加密报错
+    const accountKey = acme_key_map[sign];
+    const eab = acme_eab_map[sign];
+    if (eab !== undefined && (!accountKey || !eab.kid || !eab.hmacKey)) {
+        const caLabel = CA_LABEL_MAP[sign] || sign;
+        throw new Error(
+            `未配置 ${caLabel} 的 ACME 账户凭据（账户私钥与 EAB KID/HMAC），请前往「系统管理 → 证书提供商」配置，或改选免配置的 Let's Encrypt`
+        );
     }
-    if (order_info['sign'] == "sslcom-trust") acme_url += order_info['type'].substring(0, 3);
-    let client_data: Client = new acme.Client({
+    if (!accountKey) {
+        throw new Error("缺少 ACME 账户私钥，请在「个人面板」重新生成 ACME 密钥");
+    }
+
+    if (sign === "sslcom-trust") {
+        acme_url += String(order_info['type'] || "eccp256").substring(0, 3);
+    }
+
+    const client_data: Client = new acme.Client({
         directoryUrl: acme_url,
-        accountKey: acme_key_map[order_info.sign],
-        externalAccountBinding: acme_eab_map[order_info.sign],
+        accountKey: accountKey,
+        externalAccountBinding: eab,
     });
-    try { // 获取账户信息 ================================
+
+    try {
         client_data.getAccountUrl();
-    } catch (e) { // 尝试创建账户 ========================
+    } catch {
         try {
             await client_data.createAccount({
                 termsOfServiceAgreed: true,
@@ -545,89 +1038,85 @@ async function getStart(env: Bindings, order_user: any, order_info: any) {
             });
         } catch (e) {
             if (e instanceof Error) {
-                console.error("Error stack:", e.stack);
-                console.error("Error message:", e.message);
+                console.error("createAccount error:", e.message, e.stack);
             } else {
-                console.error("An unknown error occurred:", e);
+                console.error("createAccount unknown error:", e);
             }
             throw e;
-            // return null
         }
     }
     return client_data;
 }
 
 // 获取验证数据 ####################################################################################
-async function getAuthy(client_data: any, orders_data: any) {
-    let author_list: any[] = await client_data.getAuthorizations(orders_data);
-    let author_maps: Record<string, any> = {}
-    // console.log("author_list: ", author_list);
+async function getAuthy(client_data: any, orders_data: any, domain_items?: any[]) {
+    const preferHttpSet = new Set<string>();
+    if (Array.isArray(domain_items)) {
+        for (const it of domain_items) {
+            if (it?.type === "web-self" || it?.isIP) {
+                preferHttpSet.add(String(it.name || "").toLowerCase());
+            }
+        }
+    }
+
+    const author_list: any[] = await client_data.getAuthorizations(orders_data);
+    const author_maps: Record<string, any> = {};
+
     for (const author_data of author_list) {
-        // 待验证信息 ======================================
-        let author_info: any = author_data['identifier'];
+        const author_info: any = author_data['identifier'];
         let author_name: string = author_info['value'];
-        if (author_data['wildcard'] === true)
+        if (author_data['wildcard'] === true) {
             author_name = "*." + author_name;
-        // let author_type: string = author_info['type'];
-        // 查找验证信息（优先dns-01，IP证书使用http-01）=================================
-        let author_save = undefined
-        // console.log(author_data)
-        for (const c of author_data['challenges']) {
-            if (c.type === "dns-01") {
-                author_save = c
-                break
+        }
+
+        const preferHttp = preferHttpSet.has(author_name.toLowerCase());
+        const preferredOrder = preferHttp ? ["http-01", "dns-01"] : ["dns-01", "http-01"];
+
+        let author_save: any = undefined;
+        for (const chType of preferredOrder) {
+            const found = (author_data['challenges'] || []).find((c: any) => c.type === chType);
+            if (found) {
+                author_save = found;
+                break;
             }
         }
-        // 如果没有dns-01（如IP证书），尝试http-01
-        if (author_save == undefined) {
-            for (const c of author_data['challenges']) {
-                if (c.type === "http-01") {
-                    author_save = c
-                    break
-                }
-            }
-        }
-        if (author_save == undefined) continue
-        let author_text = await client_data.getChallengeKeyAuthorization(author_save)
-        console.log(author_text);
-        // 返回结果 ========================================
-        // console.log(author_name, author_type, author_save['token']);
+        if (author_save == undefined) continue;
+
+        const author_text = await client_data.getChallengeKeyAuthorization(author_save);
         author_maps[author_name] = {
             text: author_text,
             data: author_save,
             auth: author_data,
-        }
+        };
     }
-    // console.log(author_maps);
     return author_maps;
 }
 
-async function dnsCheck(author_save: any, domain_item: any) {
-    if (author_save[domain_item.name] == undefined) return false;
-    // 设置数据 =============================================
-    let domain_name = domain_item.name.replaceAll("*.", "")
-    let author_text = domain_item.auth; // 目标解析记录
-    let domain_type = "TXT" // 待验证域名格式文本TXT
-    if (domain_item.type == "dns-auto") { // 如果DNS-AUTO模式
-        domain_type = "CNAME" // 此时需检查CNAME而不是TXT记录
-        author_text = domain_item.auto // 验证内容也改为CNAME
-    } // 查询DNS ============================================
-    let author_flag: boolean = false // 任意一个DNS正确则通过
-    let record_list: any = await query.queryDNS(
-        "_acme-challenge." + domain_name, domain_type)
-    // console.log('Records for', domain_name, ':');
-    for (let record_item of record_list) { // 查询所有DNS记录
-        // console.log(record_item['data']);
-        // console.log(author_text);
-        if (record_item['data'] == author_text) {
-            author_flag = true;
-            break;
-        }
-    }
-    // console.log(author_flag);
-    return author_flag;
+async function checkCnameDelegation(cleanDomain: string, expectedTarget: string): Promise<boolean> {
+    const expected = agent.normalizeDomain(expectedTarget);
+    if (!expected) return false;
+    const records = await query.queryDNS(`_acme-challenge.${cleanDomain}`, "CNAME");
+    return records.some((r) => agent.normalizeDomain(r.data) === expected);
 }
 
-async function dnsOrder(author_save: any, domain_item: any) {
+async function dnsCheck(author_save: any, domain_item: any): Promise<boolean> {
+    if (author_save[domain_item.name] == undefined) return false;
+    const cleanDomain = agent.normalizeDomain(domain_item.name);
+    const expectedAuth = String(domain_item.auth || "").trim();
 
+    // 1) 方案 B（Cloudflare 直连 TXT）或 手动 TXT（dns-self）
+    if (domain_item.type !== "dns-auto" || domain_item.mode === "cf-direct") {
+        const recordName = `_acme-challenge.${cleanDomain}`;
+        const records = await query.queryDNS(recordName, "TXT");
+        return records.some((r) => String(r.data || "").trim() === expectedAuth);
+    }
+
+    // 2) 兼容 DCV CNAME 代理模式：检查 CNAME 是否指向 domain_item.auto，且代理域 TXT 已生效
+    const expectedCname = agent.normalizeDomain(domain_item.auto || "");
+    if (!expectedCname) return false;
+    const cnameOk = await checkCnameDelegation(cleanDomain, expectedCname);
+    if (!cnameOk) return false;
+    const txtRecords = await query.queryDNS(expectedCname, "TXT");
+    if (txtRecords.length === 0) return false;
+    return txtRecords.some((r) => String(r.data || "").trim() === expectedAuth);
 }

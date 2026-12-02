@@ -25,8 +25,10 @@ export type Bindings = {
     // 邮件 / 站点 / 鉴权 -------------------------------------------
     MAIL_KEYS: string, MAIL_SEND: string, AUTH_KEYS: string, SITE_KEYS?: string,
     SITE_HOST?: string, SITE_TITLE?: string,
-    // DNS 代理 -----------------------------------------------------
+    // DNS 自动验证 / 代理 ------------------------------------------
     DCV_AGENT: string, DCV_EMAIL: string, DCV_TOKEN: string, DCV_ZONES: string,
+    // Let's Encrypt 自定义目录 / 反代地址 --------------------------
+    LE_DIRECTORY?: string,
     // ACME 账号（各 CA 的 EAB） -----------------------------------
     GTS_keyMC: string, GTS_keyID: string, GTS_KeyTS: string, GTS_useIt: string,
     SSL_keyMC: string, SSL_keyID: string, SSL_KeyTS: string, SSL_useIt: string,
@@ -127,16 +129,19 @@ app.use('/apply/', async (c: Context): Promise<Response> => {
             next: new Date(new Date().setDate(new Date().getDate() + 7)).getTime(),
             text: "订单提交成功",
         })
-        // 创建订单后立即推进一次状态机（生成 ACME 订单 + 写入 TXT 挑战记录）
-        // 若推进失败（如 ACME 服务端拒绝），把错误原因回显给前端，便于用户即时看到失败原因
+        // 创建订单后立即推进一次状态机（生成 ACME 订单 + 自动写 CF TXT + 自动验证与签发）
+        // 若推进失败（flag<0，如 ACME 服务端拒绝）或 DNS 写入受阻（flag=1，如 CF Token 无权限），
+        // 把明确错误原因回显给前端，便于用户即时排查。
         let apply_warn: string | null = null;
         try {
             await certs.processOne(c.env, uuid);
-            // 再查一次订单，如果已经被置为失败状态（flag=-1），把 text 作为警告返回
             const fresh: any = await saves.selectDB(
                 c.env.DB_CF, "Apply", {uuid: {value: uuid}});
-            if (fresh && fresh[0] && Number(fresh[0].flag) < 0) {
-                apply_warn = String(fresh[0].text || "证书申请处理失败");
+            if (fresh && fresh[0]) {
+                const f = Number(fresh[0].flag);
+                if (f < 0 || f === 1) {
+                    apply_warn = String(fresh[0].text || "证书申请处理失败");
+                }
             }
         } catch (e) {
             const {extractAcmeError} = await import("./certs");
@@ -212,15 +217,19 @@ app.use('/order/', async (c: Context): Promise<Response> => {
             let order_save: any = order_uuid == "all" ? order_data : order_data[0];
             return c.json({"flags": 0, "order": order_save}, 200);
         } else { // 对订单执行操作 ----------------------------------------------------------
-            if (order_acts === "verify" && order_data[0].flag == 2) {// 提交验证请求
+            if (!order_data || order_data.length === 0) {
+                return c.json({"flags": 6, "texts": "请求订单不存在"}, 404);
+            }
+            if (order_acts === "verify" && Number(order_data[0].flag) === 2) {// 提交验证请求并立即推进
                 await saves.updateDB(c.env.DB_CF, "Apply", {flag: 3}, {uuid: order_uuid})
-                let order_info = order_data[0]; // 获取当前订单详细情况
-                let order_mail = order_info['mail']; // 当前订单用户邮箱
-                let order_user: any = (await saves.selectDB( // 查询申请者信息
+                let order_info = order_data[0];
+                let order_mail = order_info['mail'];
+                let order_user: any = (await saves.selectDB(
                     c.env.DB_CF, "Users", {mail: {value: order_mail}}))[0];
                 await opDomain(c.env, order_user, order_info, ["all"]);
+                await certs.processOne(c.env, order_uuid);
             } else if (order_acts === "process") { // 立即按当前 flag 一键推进到底
-                let order_info = order_data[0]; // 获取当前订单详细情况
+                let order_info = order_data[0];
                 let cur_flag = Number(order_info['flag']);
                 if (cur_flag === 5 || cur_flag < 0)
                     return c.json({"flags": 0, "texts": "当前订单无需处理", "order": order_acts});
@@ -234,25 +243,50 @@ app.use('/order/', async (c: Context): Promise<Response> => {
                     await opDomain(c.env, order_user, fresh_info, ["all"]);
                 }
                 await certs.processOne(c.env, order_uuid);
-            } else if (order_acts === "reload")
-                await saves.updateDB(c.env.DB_CF, "Apply", {flag: 0}, {uuid: order_uuid})
-            else if (order_acts === "modify" || order_acts === "cancel")
-                await saves.deleteDB(c.env.DB_CF, "Apply", {uuid: order_uuid})
-            else if (order_acts === "single") {
+            } else if (order_acts === "reload" || order_acts === "re_new") {
+                const order_info = order_data[0];
+                await certs.cleanupOrderDnsRecords(c.env, order_info);
+                let resetListStr = order_info['list'];
+                try {
+                    const arr = JSON.parse(order_info['list'] || "[]") || [];
+                    resetListStr = JSON.stringify(arr.map((it: any) => ({
+                        ...it,
+                        flag: 0,
+                        auth: "",
+                        text: "",
+                        cf_record_id: "",
+                    })));
+                } catch { /* ignore */ }
+                await saves.updateDB(c.env.DB_CF, "Apply", {
+                    flag: 0,
+                    data: "",
+                    list: resetListStr,
+                    text: order_acts === "re_new" ? "正在发起续期流程" : "正在重新生成验证信息",
+                }, {uuid: order_uuid});
+                await certs.processOne(c.env, order_uuid);
+            } else if (order_acts === "modify" || order_acts === "cancel") {
+                await certs.cleanupOrderDnsRecords(c.env, order_data[0]);
+                await saves.deleteDB(c.env.DB_CF, "Apply", {uuid: order_uuid});
+            } else if (order_acts === "single") {
                 order_acts += "-" + order_push
                 if (order_push == undefined || order_push == "undefined")
                     return c.json({"flags": 5, "texts": "请求操作无效", "order": order_acts});
-                let order_info = order_data[0]; // 获取当前订单详细情况
-                let order_mail = order_info['mail']; // 当前订单用户邮箱
-                let order_user: any = (await saves.selectDB( // 查询申请者信息
+                let order_info = order_data[0];
+                let order_mail = order_info['mail'];
+                let order_user: any = (await saves.selectDB(
                     c.env.DB_CF, "Users", {mail: {value: order_mail}}))[0];
                 await opDomain(c.env, order_user, order_info, [order_push]);
+                const fresh_info: any = (await saves.selectDB(
+                    c.env.DB_CF, "Apply", {uuid: {value: order_uuid}}))[0];
+                if (fresh_info && Number(fresh_info['flag']) === 3) {
+                    await certs.processOne(c.env, order_uuid);
+                } else if (fresh_info) {
+                    await certs.dnsAuthy(c.env, order_user, fresh_info);
+                }
             } else if (order_acts === "ca_get") {
                 order_acts = order_data[0].cert;
             } else if (order_acts === "ca_key") {
                 order_acts = order_data[0].keys;
-            } else if (order_acts === "re_new") {
-                await saves.updateDB(c.env.DB_CF, "Apply", {flag: 0}, {uuid: order_uuid})
             } else if (order_acts === "rm_key") {
                 await saves.updateDB(c.env.DB_CF, "Apply", {keys: ""}, {uuid: order_uuid})
             } else if (order_acts === "ca_del") {

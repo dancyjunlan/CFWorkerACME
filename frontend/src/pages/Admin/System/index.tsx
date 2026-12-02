@@ -40,6 +40,7 @@ import {
   deleteAdminConf,
   testMail,
   testCaptcha,
+  testCloudflare,
 } from '@api/adminConfs';
 import { useBootstrapStore } from '@stores/useBootstrapStore';
 
@@ -112,6 +113,14 @@ export default function AdminSystemPage() {
   const [captchaTestOpen, setCaptchaTestOpen] = useState(false);
   const [captchaToken, setCaptchaToken] = useState('');
   const [captchaTesting, setCaptchaTesting] = useState(false);
+
+  // Cloudflare Token 测试状态
+  const [cfTesting, setCfTesting] = useState(false);
+  const [cfTestResult, setCfTestResult] = useState<{
+    ok: boolean;
+    message: string;
+    zones?: Array<{ id: string; name: string; status: string }>;
+  } | null>(null);
 
   const fetchAll = async () => {
     setLoading(true);
@@ -410,6 +419,32 @@ export default function AdminSystemPage() {
     }
   };
 
+  const doCfTest = async () => {
+    setCfTesting(true);
+    setCfTestResult(null);
+    try {
+      const res: any = await testCloudflare();
+      if (res?.flags === 0) {
+        message.success(res.texts || 'Cloudflare Token 验证通过');
+        setCfTestResult({
+          ok: true,
+          message: res.texts || '验证通过',
+          zones: res.zones || [],
+        });
+      } else {
+        const msg = res?.texts || 'Cloudflare Token 验证失败';
+        message.error(msg);
+        setCfTestResult({ ok: false, message: msg });
+      }
+    } catch (e: any) {
+      const msg = e?.texts || e?.message || 'Cloudflare Token 测试失败';
+      message.error(msg);
+      setCfTestResult({ ok: false, message: msg });
+    } finally {
+      setCfTesting(false);
+    }
+  };
+
   const mailEnabledBtnSave = useMemo(
     () => (
       <Button
@@ -520,23 +555,78 @@ export default function AdminSystemPage() {
         })}
       </Card>
 
-      {/* DCV（Cloudflare DNS 代理）============================= */}
-      <Card title="DCV（Cloudflare DNS 代理）" style={{ marginBottom: 16 }}>
-        {renderText('DCV_AGENT', 'DCV_AGENT', {
-          help: '用于 dns-auto 模式下的验证子域后缀',
+      {/* Cloudflare DNS 自动验证 / DCV 代理 ==================== */}
+      <Card
+        title="Cloudflare DNS 自动验证（支持全自动 TXT / DCV 代理）"
+        style={{ marginBottom: 16 }}
+        extra={
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            仅填写 DCV_TOKEN 即可自动匹配账号内所有域名的 Zone 并写入 TXT
+          </Typography.Text>
+        }
+      >
+        {renderText('DCV_TOKEN', 'Cloudflare API Token', {
+          placeholder: '推荐使用 API Token（Zone:Read + DNS:Edit），也兼容 Global API Key',
+          help: '推荐在 Cloudflare Profile → API Tokens 创建具备 Zone:Read + DNS:Edit 权限的 Token',
         })}
-        {renderText('DCV_EMAIL', 'DCV_EMAIL', {
-          help: 'Cloudflare 账户邮箱（X-Auth-Email）',
+        {renderText('DCV_ZONES', '默认 Zone ID（可选）', {
+          placeholder: '留空时自动根据域名查找所属 Zone',
+          help: '仅在 Token 无 Zone:Read 权限或使用 DCV 代理时填写',
         })}
-        {renderText('DCV_TOKEN', 'DCV_TOKEN', {
-          help: 'Cloudflare Global API Key / Key Token',
+        {renderText('DCV_EMAIL', 'Cloudflare 邮箱（可选）', {
+          placeholder: '使用 API Token 时可留空；使用 Global API Key 时必填',
+          help: '仅旧版 Global API Key 需要配合 X-Auth-Email 使用',
         })}
-        {renderText('DCV_ZONES', 'DCV_ZONES', {
-          help: '托管 DCV 子域的 Zone ID',
+        {renderText('DCV_AGENT', 'DCV 代理域（可选）', {
+          placeholder: '留空则直接为托管在 Cloudflare 的域名添加 TXT 记录',
+          help: '仅需为非 Cloudflare 托管域名提供 CNAME 委托代理时填写',
         })}
+        <Divider style={{ margin: '12px 0' }} />
+        <Space direction="vertical" style={{ width: '100%' }}>
+          <Space>
+            <Button
+              icon={<ExperimentOutlined />}
+              loading={cfTesting}
+              onClick={doCfTest}
+            >
+              测试 Cloudflare Token
+            </Button>
+            {dirty.DCV_TOKEN && (
+              <Typography.Text type="warning" style={{ fontSize: 12 }}>
+                请先点击 DCV_TOKEN 右侧保存图标后再测试
+              </Typography.Text>
+            )}
+          </Space>
+          {cfTestResult && (
+            <div
+              style={{
+                padding: '8px 12px',
+                borderRadius: 6,
+                fontSize: 12,
+                background: cfTestResult.ok
+                  ? 'rgba(82, 196, 26, 0.08)'
+                  : 'rgba(255, 77, 79, 0.08)',
+                border: cfTestResult.ok
+                  ? '1px solid rgba(82, 196, 26, 0.3)'
+                  : '1px solid rgba(255, 77, 79, 0.3)',
+              }}
+            >
+              <div>{cfTestResult.message}</div>
+              {cfTestResult.zones && cfTestResult.zones.length > 0 && (
+                <div style={{ marginTop: 6, display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                  {cfTestResult.zones.map((z) => (
+                    <Tag key={z.id} color="blue">
+                      {z.name}
+                    </Tag>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </Space>
       </Card>
 
-      {/* 证书提供商 · 三家 CA ==================================== */}
+      {/* 证书提供商 · CA ========================================== */}
       <Card
         title="证书提供商（CA）"
         style={{ marginBottom: 16 }}
@@ -547,6 +637,14 @@ export default function AdminSystemPage() {
         }
       >
         <Typography.Title level={5} style={{ marginTop: 0 }}>
+          Let&apos;s Encrypt（默认免配置启用）
+        </Typography.Title>
+        {renderText('LE_DIRECTORY', 'LE_DIRECTORY（可选反代地址）', {
+          placeholder: '留空直连 https://acme-v02.api.letsencrypt.org/directory',
+          help: '若 Workers 直连 Let\'s Encrypt 遇到 525 SSL 握手失败，可填入自建反代 /directory 地址',
+        })}
+        <Divider />
+        <Typography.Title level={5}>
           Google Trust Services
         </Typography.Title>
         {renderBool('GTS_useIt', '启用 GTS', '关闭后前端隐藏该选项')}

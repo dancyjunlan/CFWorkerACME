@@ -47,11 +47,13 @@ const DEFAULT_CONFS: Record<string, string> = {
     MONTHLY_APPLY_LIMIT: "0",
     // 开放 API 速率限制（次/分钟） --------------------------------------
     API_RATE_LIMIT: "60",
-    // DCV（Cloudflare DNS 代理）----------------------------------------
+    // DCV（Cloudflare DNS 自动验证 / 代理）------------------------------
     DCV_AGENT: "",
     DCV_EMAIL: "",
     DCV_TOKEN: "",
     DCV_ZONES: "",
+    // Let's Encrypt 自定义目录 / 反代地址（留空则直连官方）--------------
+    LE_DIRECTORY: "",
     // 证书提供商 · Google Trust Services -------------------------------
     // *_useIt  是否启用； *_keyMC HMAC 密钥； *_keyID EAB kid； *_KeyTS 账户私钥 PEM
     GTS_useIt: "",
@@ -161,11 +163,14 @@ async function ensureUsersColumns(dao: Dao): Promise<void> {
 }
 
 /**
- * 播种默认配置：仅对 Confs 中尚不存在的 key 插入，保证幂等。
+ * 播种默认配置：仅对 Confs 中尚不存在且默认值非空的 key 插入，保证幂等。
+ * 默认值为空字符串 "" 的凭据/可选配置不写入 Confs，避免覆盖 wrangler / Workers 环境变量
+ * 或在删除回退后被冷启动重新写回空串。
  */
 async function seedDefaultConfs(dao: Dao): Promise<void> {
     const now = Date.now();
     for (const [name, data] of Object.entries(DEFAULT_CONFS)) {
+        if (data === "") continue;
         const existed = await dao.getConf(name);
         if (existed === null || existed === undefined) {
             await dao.upsertConf(name, data, now);

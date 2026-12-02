@@ -10,7 +10,8 @@ const {log} = require('./logger');
 // 以便在 Cloudflare Workers 等无 Node http adapter 的环境下正常工作。
 // 因此这里不再 require('./axios')，避免在 Workers 环境意外触发
 // axios 默认 http adapter 导致 "adapter http is not available in the build" 错误。
-import xior from 'xior';
+const _xiorMod = require('xior');
+const xior = _xiorMod && _xiorMod.default ? _xiorMod.default : _xiorMod;
 
 /**
  * ACME HTTP client
@@ -49,22 +50,48 @@ class HttpClient {
     async request(url, method, opts = {}) {
         opts.url = url;
         opts.method = method;
+        // xior 使用 validateResponse（而非 axios 的 validateStatus）控制非 2xx 是否抛错；
+        // acme-client 依赖拿到 400 badNonce / 4xx 响应对象来执行重试和 RFC 8555 错误解析。
         opts.validateStatus = null;
+        opts.validateResponse = () => true;
         console.log("Request URL: " + opts.url)
         /* Headers */
         if (typeof opts.headers === 'undefined') {
             opts.headers = {};
         }
 
-        opts.headers['Content-Type'] = 'application/jose+json';
+        if (String(method || '').toLowerCase() === 'post') {
+            opts.headers['Content-Type'] = 'application/jose+json';
+        }
 
         /* Request */
         log(`HTTP request: ${method} ${url}`);
         // const resp = await axios.request(opts);
-        let resp = await xior.request(opts);
+        // xior 遇到非 2xx（例如常见的 400 badNonce）会抛出 XiorError，
+        // 需从 err.response 取回完整响应对象交给 acme-client 做 badNonce 重试与错误解析。
+        let resp;
+        try {
+            resp = await xior.request(opts);
+        } catch (err) {
+            if (err && err.response) {
+                resp = err.response;
+            } else {
+                throw err;
+            }
+        }
         const headers = {};
-        for (const [key, value] of resp.headers) {
-            headers[key] = value;
+        if (resp.headers && typeof resp.headers.forEach === 'function') {
+            resp.headers.forEach((value, key) => {
+                headers[String(key).toLowerCase()] = value;
+            });
+        } else if (resp.headers && typeof resp.headers[Symbol.iterator] === 'function') {
+            for (const [key, value] of resp.headers) {
+                headers[String(key).toLowerCase()] = value;
+            }
+        } else if (resp.headers && typeof resp.headers === 'object') {
+            for (const [key, value] of Object.entries(resp.headers)) {
+                headers[String(key).toLowerCase()] = value;
+            }
         }
         resp.headers = headers
 

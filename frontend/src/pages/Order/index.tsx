@@ -33,16 +33,16 @@ export default function OrderPage() {
   const [operating, setOperating] = useState(false);
   const [actionTip, setActionTip] = useState('处理中，请稍候...');
 
-  const load = async () => {
+  const load = async (silent = false) => {
     if (!uuid) return;
-    setLoading(true);
+    if (!silent) setLoading(true);
     try {
       const data = await getOrder(uuid);
       setOrder(data);
     } catch {
-      setOrder(null);
+      if (!silent) setOrder(null);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
@@ -50,6 +50,16 @@ export default function OrderPage() {
     load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [uuid]);
+
+  // 订单处于自动验证/签发中（flag 3/4）时，每 8 秒静默轮询一次，拿到证书后自动停止
+  useEffect(() => {
+    if (!uuid || !order || (order.flag !== 3 && order.flag !== 4)) return;
+    const timer = window.setInterval(() => {
+      load(true);
+    }, 8000);
+    return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [uuid, order?.flag]);
 
   const handleAction = async (
     action: OrderAction,
@@ -205,7 +215,7 @@ export default function OrderPage() {
           <Button
             size="small"
             icon={<RefreshCw size={12} />}
-            onClick={load}
+            onClick={() => load()}
             loading={loading}
           >
             刷新
