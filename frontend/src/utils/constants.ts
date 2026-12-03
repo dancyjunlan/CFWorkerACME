@@ -104,6 +104,12 @@ export const AUTH_OPTIONS = [
   { value: 'web-self', label: 'WEB 文件验证' },
 ];
 
+// 通配符证书（*.xxx）按 ACME 规范仅支持 DNS-01 验证，不支持 HTTP-01 (web-self)
+export const AUTH_OPTIONS_WILDCARD = [
+  { value: 'dns-auto', label: 'Cloudflare 自动 DNS' },
+  { value: 'dns-self', label: 'DNS TXT 手动' },
+];
+
 // IP证书模式下只允许WEB验证
 export const AUTH_OPTIONS_IP = [
   { value: 'web-self', label: 'WEB 文件验证' },

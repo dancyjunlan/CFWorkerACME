@@ -120,6 +120,15 @@ async function handleCreateOrder(c: Context<{ Bindings: Bindings }>): Promise<Re
     }
 
     // 组织 Apply 记录，复用 Web 格式
+    for (const d of body.domains) {
+        const dName = String(d?.name || "").trim();
+        if ((dName.startsWith("*.") || d?.wild) && d?.type === "web-self") {
+            return c.json({
+                code: "BAD_REQUEST",
+                message: `通配符域名（${dName}）不支持 WEB 文件验证，请使用 dns-auto 或 dns-self`,
+            }, 400);
+        }
+    }
     const domainSave = body.domains.map((d: any) => ({
         name: d.name, wild: !!d.wild, root: !!d.root, type: d.type ?? "dns-self",
         flag: 0, text: "",

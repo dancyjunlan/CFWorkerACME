@@ -4,7 +4,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 import SectionHeader from '@components/Layout/SectionHeader';
 import Kaomoji from '@components/molecules/Kaomoji';
 import type { DomainRowForm } from './index';
-import { AUTH_OPTIONS, AUTH_OPTIONS_IP } from '@utils/constants';
+import { AUTH_OPTIONS, AUTH_OPTIONS_IP, AUTH_OPTIONS_WILDCARD } from '@utils/constants';
 import styles from './Apply.module.css';
 
 const MAX_DOMAINS = 10;
@@ -43,12 +43,14 @@ export interface DomainSectionProps {
   domains: DomainRowForm[];
   onChange: (domains: DomainRowForm[]) => void;
   defaultRow: () => DomainRowForm;
+  defaultVerify: DomainRowForm['verification'];
 }
 
 export default function DomainSection({
   domains,
   onChange,
   defaultRow,
+  defaultVerify,
 }: DomainSectionProps) {
   const updateRow = (id: string, patch: Partial<DomainRowForm>) => {
     onChange(domains.map((d) => (d.id === id ? { ...d, ...patch } : d)));
@@ -131,8 +133,10 @@ export default function DomainSection({
                     checked={d.isIP}
                     onChange={(c) => updateRow(d.id, {
                       isIP: c,
-                      // 勾选IP证书时：强制WEB验证、禁用通配符
-                      ...(c ? { wildcard: false, includeRoot: false, verification: 'web-self' as const } : {}),
+                      // 勾选 IP 证书时：强制 WEB 验证、禁用通配符；取消时恢复默认验证方式
+                      ...(c
+                        ? { wildcard: false, includeRoot: false, verification: 'web-self' as const }
+                        : { includeRoot: true, verification: defaultVerify, manualVerify: false }),
                     })}
                   />
                   <span>IP 证书</span>
@@ -142,7 +146,11 @@ export default function DomainSection({
                     <Switch
                       size="small"
                       checked={d.wildcard}
-                      onChange={(c) => updateRow(d.id, { wildcard: c })}
+                      onChange={(c) => updateRow(d.id, {
+                        wildcard: c,
+                        // ACME 协议规定通配符证书仅支持 DNS-01，自动从 web-self 切换回 DNS 验证
+                        ...(c && d.verification === 'web-self' ? { verification: defaultVerify } : {}),
+                      })}
                     />
                     <span>通配符 (*.)</span>
                   </label>
@@ -160,10 +168,13 @@ export default function DomainSection({
               </div>
 
               <Segmented
-                options={d.isIP ? AUTH_OPTIONS_IP : AUTH_OPTIONS}
+                options={d.isIP ? AUTH_OPTIONS_IP : d.wildcard ? AUTH_OPTIONS_WILDCARD : AUTH_OPTIONS}
                 value={d.verification}
                 onChange={(v) =>
-                  updateRow(d.id, { verification: v as DomainRowForm['verification'] })
+                  updateRow(d.id, {
+                    verification: v as DomainRowForm['verification'],
+                    manualVerify: true,
+                  })
                 }
                 className={styles.verifySeg}
                 block

@@ -38,6 +38,8 @@ interface DomainRowForm {
   includeRoot: boolean;
   verification: 'dns-self' | 'dns-auto' | 'web-self';
   isIP: boolean;
+  /** 用户是否手动切换过验证方式 */
+  manualVerify?: boolean;
 }
 
 interface FormState {
@@ -116,17 +118,19 @@ export default function Apply() {
     subject: {},
   });
 
-  // 当 bootstrap 异步加载完毕且检测到已配置 Cloudflare Token 时，将尚未填写域名的默认行切换为 dns-auto
+  // 当 bootstrap 异步加载完毕且检测到已配置 Cloudflare Token 时，将用户未手动改过的非 IP 行默认切换为 dns-auto
   useEffect(() => {
     if (!bootstrap?.dcv_configured) return;
     setState((s) => {
-      if (s.domains.length === 1 && !s.domains[0].domain && !s.domains[0].isIP && s.domains[0].verification === 'dns-self') {
-        return {
-          ...s,
-          domains: [{ ...s.domains[0], verification: 'dns-auto' }],
-        };
-      }
-      return s;
+      let changed = false;
+      const nextDomains = s.domains.map((d) => {
+        if (!d.isIP && !d.manualVerify && d.verification === 'dns-self') {
+          changed = true;
+          return { ...d, verification: 'dns-auto' as const };
+        }
+        return d;
+      });
+      return changed ? { ...s, domains: nextDomains } : s;
     });
   }, [bootstrap?.dcv_configured]);
 
@@ -363,6 +367,7 @@ export default function Apply() {
                   domains={state.domains}
                   onChange={updateDomains}
                   defaultRow={() => DEFAULT_DOMAIN(defaultVerifyMode)}
+                  defaultVerify={defaultVerifyMode}
                 />
               )}
               {step === 1 && (

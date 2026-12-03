@@ -57,9 +57,10 @@ function DomainPanel({
   const isVerifiable = flag === 2;
 
   const cleanDomain = domain.name.replace(/^\*\./, '');
+  const isWildcard = domain.name.startsWith('*.') || !!domain.wild;
   const isCfDirect = domain.type === 'dns-auto' && domain.mode === 'cf-direct';
   const isDcvCname = domain.type === 'dns-auto' && domain.mode !== 'cf-direct';
-  const isHttp = domain.type === 'web-self';
+  const isHttp = domain.type === 'web-self' && !isWildcard && !!domain.token;
 
   const recordName = isHttp
     ? `http://${cleanDomain}/.well-known/acme-challenge/${domain.token || ''}`
@@ -149,7 +150,7 @@ function DomainPanel({
                   onClick={onVerify}
                   disabled={!isVerifiable}
                 >
-                  {isVerifiable ? '触发验证' : '耐心等待...'}
+                  {isVerifiable ? '触发验证' : flag >= 4 ? '已通过验证' : '耐心等待...'}
                 </Button>
               </div>
             </div>

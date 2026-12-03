@@ -678,8 +678,10 @@ export async function dnsAuthy(env: Bindings, order_user: any, order_info: any, 
                 continue;
             }
             if (domain_item.type === "web-self") {
-                // HTTP-01 直接交给 ACME 服务端验证
-                readyMap.set(name, true);
+                // HTTP-01 本地原生 fetch 预检查：未部署验证文件时保留 flag=2 并提示，避免直接被 CA 打成失效
+                const ok = await httpCheck(author_data, domain_item);
+                readyMap.set(name, ok);
+                if (!ok) allReady = false;
                 continue;
             }
             const ok = await dnsCheck(author_save, domain_item);
@@ -716,6 +718,13 @@ export async function dnsAuthy(env: Bindings, order_user: any, order_info: any, 
                 domain_item.text = "Cloudflare TXT 记录已写入，等待全球 DNS 生效";
                 pending_auto.push(name);
                 if (status_flag > 3) status_flag = 3;
+            } else if (domain_item.type === "web-self") {
+                const tok = domain_item.token || author_save[name]?.data?.token || "";
+                const clean = agent.normalizeDomain(name);
+                domain_item.flag = 2;
+                domain_item.text = `未在 http://${clean}/.well-known/acme-challenge/${tok} 检测到匹配的验证文件内容`;
+                pending_manual.push(name);
+                if (status_flag > 2) status_flag = 2;
             } else {
                 domain_item.flag = 2;
                 domain_item.text = "未检测到有效的 DNS 验证记录，请确认已生效";
@@ -788,7 +797,10 @@ export async function dnsAuthy(env: Bindings, order_user: any, order_info: any, 
     } else if (status_flag === 3) {
         status_text = `Cloudflare TXT 记录已写入 (${pending_auto.join(", ")})，正等待 DNS 传播生效，后台将在 1 分钟内自动重试（也可稍后点击「立即处理」）`;
     } else if (status_flag === 2) {
-        status_text = `未检测到有效的 DNS 验证记录 (${pending_manual.join(", ")})，请确认解析记录已添加并生效后重试`;
+        const hasHttpManual = domain_save.some((it) => it.flag === 2 && it.type === "web-self");
+        status_text = hasHttpManual
+            ? `未检测到有效的验证文件/DNS 记录 (${pending_manual.join(", ")})，请按提示完成部署后重试`
+            : `未检测到有效的 DNS 验证记录 (${pending_manual.join(", ")})，请确认解析记录已添加并生效后重试`;
     }
 
     await saves.updateDB(env.DB_CF, "Apply", {
@@ -1151,6 +1163,23 @@ async function checkCnameDelegation(cleanDomain: string, expectedTarget: string)
     if (!expected) return false;
     const records = await query.queryDNS(`_acme-challenge.${cleanDomain}`, "CNAME");
     return records.some((r) => agent.normalizeDomain(r.data) === expected);
+}
+
+async function httpCheck(author_data: any, domain_item: any): Promise<boolean> {
+    const token = String(domain_item?.token || author_data?.data?.token || "").trim();
+    const expectedAuth = String(domain_item?.auth || author_data?.text || "").trim();
+    const cleanDomain = agent.normalizeDomain(domain_item?.name || "");
+    if (!token || !expectedAuth || !cleanDomain) return false;
+    const url = `http://${cleanDomain}/.well-known/acme-challenge/${token}`;
+    try {
+        const res = await fetch(url, {redirect: "follow"});
+        if (!res.ok) return false;
+        const body = (await res.text()).trim();
+        return body === expectedAuth;
+    } catch (e) {
+        console.warn("[httpCheck] fetch failed:", url, e);
+        return false;
+    }
 }
 
 async function dnsCheck(author_save: any, domain_item: any): Promise<boolean> {

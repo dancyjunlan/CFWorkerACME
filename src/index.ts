@@ -85,10 +85,17 @@ app.use('/apply/', async (c: Context): Promise<Response> => {
         let domain_list = upload_json['domains'];
         let domain_save = []
         for (let domain in domain_list) {
-            // console.log(domain,domain_list[domain]);
-            domain_list[domain]["flag"] = 0;
-            domain_list[domain]["text"] = "";
-            domain_save.push(domain_list[domain]);
+            const item = domain_list[domain];
+            const dName = String(item?.name || "").trim();
+            if ((dName.startsWith("*.") || item?.wild) && item?.type === "web-self") {
+                return c.json({
+                    "flags": 3,
+                    "texts": `通配符域名（${dName}）不支持 WEB 文件验证，请选择 Cloudflare 自动 DNS 或 DNS TXT 手动验证`,
+                }, 400);
+            }
+            item["flag"] = 0;
+            item["text"] = "";
+            domain_save.push(item);
         }
 
         // 三重校验：captcha / 月度上限 / 配额 ------------------------------------
